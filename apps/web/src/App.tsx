@@ -10,6 +10,7 @@ import { TranscriptView } from "./components/TranscriptView";
 import { UrlInputForm } from "./components/UrlInputForm";
 import { JobProvider, useJobContext } from "./context/JobContext";
 import { useJobPolling } from "./hooks/useJobPolling";
+import { preferences as storage } from "./lib/preferences";
 import { DEFAULT_OPTIONS } from "./api/types";
 import type {
   AudioQuality,
@@ -23,7 +24,7 @@ const OPTIONS_STORAGE_KEY = "transcription-options";
 
 function loadOptions(): TranscriptionOptions {
   try {
-    const saved = JSON.parse(localStorage.getItem(OPTIONS_STORAGE_KEY) ?? "{}");
+    const saved = JSON.parse(storage.getItem(OPTIONS_STORAGE_KEY) ?? "{}");
     return {
       language:
         typeof saved.language === "string" &&
@@ -57,11 +58,7 @@ function DarkModeToggle() {
     const next = !dark;
     setDark(next);
     document.documentElement.classList.toggle("dark", next);
-    try {
-      localStorage.setItem("theme", next ? "dark" : "light");
-    } catch {
-      /* Optional preference. */
-    }
+    storage.setItem("theme", next ? "dark" : "light");
   };
   return (
     <button
@@ -80,11 +77,11 @@ function TranscriberPanel() {
   const { state } = useJobContext();
   const [mode, setMode] = useState<InputMode>("url");
   const [profile, setProfile] = useState<TranscriptionProfile>(() => {
-    const saved = localStorage.getItem("transcription-profile");
+    const saved = storage.getItem("transcription-profile");
     return saved === "fast" || saved === "precise" ? saved : "balanced";
   });
   const [audioQuality, setAudioQuality] = useState<AudioQuality>(() => {
-    const saved = localStorage.getItem("audio-quality");
+    const saved = storage.getItem("audio-quality");
     return saved === "compact" || saved === "best" ? saved : "balanced";
   });
   const [options, setOptions] = useState<TranscriptionOptions>(loadOptions);
@@ -95,11 +92,7 @@ function TranscriberPanel() {
   );
   const changeOptions = (next: TranscriptionOptions) => {
     setOptions(next);
-    try {
-      localStorage.setItem(OPTIONS_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      /* Optional preference. */
-    }
+    storage.setItem(OPTIONS_STORAGE_KEY, JSON.stringify(next));
   };
   useJobPolling();
 
@@ -112,7 +105,7 @@ function TranscriberPanel() {
           onChange={(event) => {
             const value = event.target.value as TranscriptionProfile;
             setProfile(value);
-            localStorage.setItem("transcription-profile", value);
+            storage.setItem("transcription-profile", value);
           }}
         >
           <option value="fast">Rápido</option>
@@ -135,7 +128,7 @@ function TranscriberPanel() {
             onChange={(event) => {
               const value = event.target.value as AudioQuality;
               setAudioQuality(value);
-              localStorage.setItem("audio-quality", value);
+              storage.setItem("audio-quality", value);
             }}
           >
             <option value="compact">Compacta</option>
@@ -254,7 +247,7 @@ function TranscriberPanel() {
         <JobQueue revision={queueRevision} />
         <ProgressIndicator />
         {state.result && state.jobId ? (
-          <TranscriptView jobId={state.jobId} result={state.result} />
+          <TranscriptView key={state.jobId} jobId={state.jobId} result={state.result} />
         ) : (
           !state.jobId && (
             <section

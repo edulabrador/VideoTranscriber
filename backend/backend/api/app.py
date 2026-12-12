@@ -1,7 +1,6 @@
 import asyncio
 import contextlib
 import logging
-import shutil
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -15,6 +14,7 @@ from backend.api.upload_limit import UploadSizeLimit
 from backend.config import settings
 from backend.core.audio import check_ffmpeg_available
 from backend.core.history import history_store
+from backend.core.job_temp import JobTemp
 from backend.core.pipeline import release_idle_models
 
 logging.basicConfig(level=logging.INFO)
@@ -23,16 +23,15 @@ _IDLE_CHECK_SECONDS = 30
 
 
 def remove_stale_temp_files() -> int:
-    """Delete job folders left in temp/ by a previous run that was closed mid-job.
-
-    Jobs never survive a restart, so nothing in them can still be in use.
-    """
+    """Reclaim abandoned media without disturbing another API or CLI process."""
     removed = 0
     if not settings.temp_dir.is_dir():
         return removed
     for path in settings.temp_dir.iterdir():
-        if path.is_dir() and not path.is_symlink() and path.name.startswith("job_"):
-            shutil.rmtree(path, ignore_errors=True)
+        if (
+            path.name.startswith("job_") and path.is_dir() and not path.is_symlink()
+            and JobTemp(path).remove_if_inactive()
+        ):
             removed += 1
     return removed
 

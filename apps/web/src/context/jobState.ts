@@ -14,10 +14,10 @@ export interface JobState {
 
 export type JobAction =
   | { type: "START_JOB"; jobId: string }
-  | { type: "UPDATE_STATUS"; status: JobStatus; stageMessage: string; progressPercent: number; error: JobError | null }
-  | { type: "SET_RESULT"; result: TranscriptResult }
-  | { type: "CONNECTION_ERROR"; message: string }
-  | { type: "RESET" };
+  | { type: "UPDATE_STATUS"; jobId: string; status: JobStatus; stageMessage: string; progressPercent: number; error: JobError | null }
+  | { type: "SET_RESULT"; jobId: string; result: TranscriptResult; baseRevision?: string }
+  | { type: "CONNECTION_ERROR"; jobId: string; message: string }
+  | { type: "RESET"; jobId: string };
 
 const initialState: JobState = {
   jobId: null, status: null, stageMessage: "", progressPercent: 0,
@@ -35,8 +35,12 @@ export function restoreJob(storage: Pick<Storage, "getItem">): JobState {
 }
 
 export function reducer(state: JobState, action: JobAction): JobState {
+  // A request can finish after the user has selected another transcript.
+  if (action.type !== "START_JOB" && action.jobId !== state.jobId) return state;
   switch (action.type) {
     case "START_JOB":
+      // Selecting the same ID cannot trigger a new poll. Keep its current state.
+      if (state.jobId === action.jobId) return state;
       return { ...initialState, jobId: action.jobId, status: "queued" };
     case "UPDATE_STATUS":
       return {
@@ -44,6 +48,7 @@ export function reducer(state: JobState, action: JobAction): JobState {
         progressPercent: action.progressPercent, error: action.error, connectionMessage: null,
       };
     case "SET_RESULT":
+      if (action.baseRevision !== undefined && action.baseRevision !== state.result?.revision) return state;
       return { ...state, status: "completed", result: action.result, connectionMessage: null };
     case "CONNECTION_ERROR":
       return { ...state, connectionMessage: action.message };

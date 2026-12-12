@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 # Characters per request. About 3 000 tokens, which fits the default context of
 # common local models with room for the instructions and the answer.
 CHUNK_CHARS = 12000
+NOTES_CHARS = 12000
 SUMMARY_FILE = "summary.md"
 
 
@@ -157,6 +158,28 @@ def summarize(
                 f"las marcas de tiempo [mm:ss] de cada tema.\n\n{part}"
             )))
         material = "\n\n".join(notes)
+        level = 0
+        # A long recording may generate more notes than one context can hold.
+        # Combine neighbouring notes in chronological order until they fit.
+        while len(material) > NOTES_CHARS:
+            level += 1
+            groups = chunks(material.splitlines(), NOTES_CHARS)
+            reduced: list[str] = []
+            for index, group in enumerate(groups, start=1):
+                check_cancelled()
+                report(f"Combinando notas, ronda {level}, parte {index} de {len(groups)}...")
+                reduced.append(_ask(current.model, (
+                    f"Combina estas notas de «{title}» en {language}. Reduce su extensión "
+                    "al menos a la mitad, manteniendo el orden, las ideas principales y "
+                    f"las marcas de tiempo originales.\n\n{group}"
+                )))
+            combined = "\n\n".join(reduced)
+            if len(combined) >= len(material) or (level >= 10 and len(combined) > NOTES_CHARS):
+                raise SummaryError(
+                    "El modelo no logró condensar las notas sin exceder el límite. "
+                    "Prueba con otro modelo de Ollama."
+                )
+            material = combined
         source = "Notas de cada parte de la transcripción"
     else:
         material = parts[0]

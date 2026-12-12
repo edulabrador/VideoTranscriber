@@ -34,6 +34,7 @@ export function ProgressIndicator() {
 
   return (
     <section
+      id="job-progress"
       className={`panel progress-panel ${isError ? "error-state" : ""}`}
       aria-label="Estado de la transcripción"
     >

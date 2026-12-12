@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 
-import { del, getJson, postJson } from "../api/client";
+import { del, postJson } from "../api/client";
 import { isTerminalStatus } from "../api/types";
-import type { HistoryItem, JobResponse, TranscriptResult } from "../api/types";
+import type { HistoryItem, JobResponse } from "../api/types";
 import { useJobContext } from "../context/JobContext";
 import { useHistory } from "../hooks/useHistory";
+import { removeDraft, readDraft } from "../lib/drafts";
 import { Icon } from "./Icon";
 import { HISTORY_CHANGED_EVENT } from "./JobQueue";
 
@@ -18,35 +19,21 @@ function savedDate(value: string) {
 }
 
 export function HistoryList() {
-  const [query, setQuery] = useState("");
   const [deleteFiles, setDeleteFiles] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const { entries, refresh, error } = useHistory(query);
+  const { entries, total, query, setQuery, page, pages, setPage, refresh, error, loading } = useHistory();
   const { state, dispatch } = useJobContext();
   const jobActive = Boolean(state.status && !isTerminalStatus(state.status));
 
-  const open = async (id: string) => {
-    setBusy(true);
+  const open = (id: string) => {
     setActionError(null);
-    try {
-      const result = await getJson<TranscriptResult>(`/api/jobs/${id}/result`);
-      dispatch({ type: "START_JOB", jobId: id });
-      dispatch({ type: "SET_RESULT", result });
-      requestAnimationFrame(() =>
-        document
-          .getElementById("transcript")
-          ?.scrollIntoView({ behavior: "smooth", block: "start" }),
-      );
-    } catch (err) {
-      setActionError(
-        err instanceof Error
-          ? err.message
-          : "No se pudo abrir la transcripción",
-      );
-    } finally {
-      setBusy(false);
-    }
+    // Let the same cancellable poll as the queue load the result exactly once.
+    dispatch({ type: "START_JOB", jobId: id });
+    requestAnimationFrame(() =>
+      (document.getElementById("transcript") ?? document.getElementById("job-progress"))
+        ?.scrollIntoView({ behavior: "smooth", block: "start" }),
+    );
   };
 
   const retry = async (entry: HistoryItem) => {
@@ -74,9 +61,10 @@ export function HistoryList() {
   };
 
   const remove = async (entry: HistoryItem) => {
+    const draftWarning = readDraft(entry.id) ? " También se descartará el borrador de esta pestaña." : "";
     if (
       !window.confirm(
-        `¿Eliminar «${entry.title}» del historial?${deleteFiles ? " También se borrarán sus archivos guardados." : " Se conservarán los archivos guardados."}`,
+        `¿Eliminar «${entry.title}» del historial?${deleteFiles ? " También se borrarán sus archivos guardados." : " Se conservarán los archivos guardados."}${draftWarning}`,
       )
     )
       return;
@@ -84,7 +72,8 @@ export function HistoryList() {
     setActionError(null);
     try {
       await del(`/api/history/${entry.id}?delete_files=${deleteFiles}`);
-      if (state.jobId === entry.id) dispatch({ type: "RESET" });
+      removeDraft(entry.id);
+      dispatch({ type: "RESET", jobId: entry.id });
       refresh();
     } catch (err) {
       setActionError(
@@ -115,9 +104,9 @@ export function HistoryList() {
         </div>
         <span
           className="count-badge"
-          aria-label={`${entries.length} resultados`}
+          aria-label={`${total} resultados`}
         >
-          {entries.length}
+          {total}
         </span>
       </div>
       <div className="search-field">
@@ -151,7 +140,7 @@ export function HistoryList() {
           )}
         </div>
       )}
-      {!entries.length && !error && (
+      {!entries.length && !error && !loading && (
         <div className="library-empty">
           <div className="empty-library-icon" aria-hidden="true">
             <Icon name={query ? "search" : "file"} size={27} />
@@ -169,7 +158,7 @@ export function HistoryList() {
         </div>
       )}
       {entries.length > 0 && (
-        <ul className="library-list">
+        <ul key={`${query}:${page}`} className="library-list" aria-busy={loading}>
           {entries.map((entry) => {
             const failed = entry.status === "failed";
             return (
@@ -185,6 +174,7 @@ export function HistoryList() {
                     <h3 title={entry.title}>{entry.title}</h3>
                     <p className="library-item-meta">
                       {savedDate(entry.created_at)} ·{" "}
+                      {entry.archived && "Versión anterior · "}
                       {failed
                         ? "No se pudo transcribir"
                         : `${entry.word_count} palabras`}
@@ -230,6 +220,19 @@ export function HistoryList() {
             );
           })}
         </ul>
+      )}
+      {pages > 1 && (
+        <nav className="library-pages" aria-label="Páginas de la biblioteca">
+          <button type="button" className="text-button" disabled={loading || page === 0}
+            onClick={() => setPage(page - 1)}>
+            Anterior
+          </button>
+          <span aria-live="polite">Página {page + 1} de {pages}</span>
+          <button type="button" className="text-button" disabled={loading || page + 1 >= pages}
+            onClick={() => setPage(page + 1)}>
+            Siguiente
+          </button>
+        </nav>
       )}
     </section>
   );

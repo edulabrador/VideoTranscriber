@@ -1,7 +1,9 @@
+import json
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 
@@ -85,6 +87,12 @@ class TranscriptionResult:
     @property
     def word_count(self) -> int:
         return len(self.text.split())
+
+    @property
+    def revision(self) -> str:
+        """Bind edits to the exact segment indices, names and text the user saw."""
+        rows = [(s.start, s.end, s.text, s.speaker) for s in self.segments]
+        return sha256(json.dumps([self.text, rows]).encode("utf-8")).hexdigest()
 
 
 def _megabytes(size: int) -> str:

@@ -68,14 +68,19 @@ def test_forced_retranscription_replaces_the_previous_result(tmp_path, monkeypat
     with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
         new_id = client.post("/api/jobs", json={"url": "https://youtu.be/abc", "force": True}).json()["id"]
     assert start.call_args.args[5] == "job_old"
+    # TestClient shutdown cancelled the mock job. Run its real pipeline as a fresh worker.
+    manager.remove_job(new_id)
+    manager.create_job(new_id)
 
-    def finish(job_id, *_args, **_kwargs):
-        save(store, job_id)
-        return make_result()
-
-    monkeypatch.setattr(routes, "run_pipeline", finish)
+    monkeypatch.setattr(pipeline, "history_store", store)
+    monkeypatch.setattr(settings, "keep_audio", False)
+    monkeypatch.setattr(pipeline.downloader, "download_media", Mock(return_value=Mock(
+        title="Prueba", audio_language=None, audio_format_id=None, audio_selection="default",
+    )))
+    monkeypatch.setattr(pipeline, "transcribe_audio", Mock(return_value=make_result()))
     routes._run_job(new_id, pipeline.URLSource("https://youtu.be/abc"), "balanced",
                     "balanced", None, "job_old")
+    assert manager.get_job(new_id).status == "completed", manager.get_job(new_id).error
     assert [e["id"] for e in store.list_entries()] == [new_id]
     assert not (store._output_dir / "job_old").exists()
 

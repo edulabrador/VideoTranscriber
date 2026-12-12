@@ -159,11 +159,17 @@ export function UrlInputForm({
         <input
           type="checkbox"
           checked={force}
+          aria-describedby={force ? "force-notice" : undefined}
           onChange={(event) => setForce(event.target.checked)}
           disabled={submitting}
         />
         Volver a transcribir, aunque exista un resultado guardado
       </label>
+      {force && (
+        <p id="force-notice" className="field-hint">
+          Si la versión anterior tiene correcciones o un resumen, la conservarás en tu biblioteca.
+        </p>
+      )}
       <button
         type="submit"
         disabled={submitting || !urls.length}

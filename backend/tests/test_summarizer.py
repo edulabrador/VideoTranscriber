@@ -103,6 +103,37 @@ def test_chunks_never_exceed_the_limit_even_for_one_long_line():
     assert "".join(parts).replace("\n", "") == "a" * 250 + "b" * 10
 
 
+def test_recursive_summary_keeps_all_topics_in_order(monkeypatch):
+    monkeypatch.setattr(summarizer, "CHUNK_CHARS", 20)
+    monkeypatch.setattr(summarizer, "NOTES_CHARS", 65)
+    monkeypatch.setattr(summarizer, "status", lambda: summarizer.OllamaStatus(True, "local"))
+    topics = iter("ABCDEFGH")
+    rounds = []
+
+    def ask(_model, prompt):
+        if prompt.startswith("Esta es"):
+            return next(topics) + "." * 24
+        material = prompt.split("\n\n", 1)[1].split("\n\nEscribe en", 1)[0]
+        assert len(material) <= 65
+        if prompt.startswith("Combina"):
+            rounds.append(material)
+            return "".join(c for c in material if c.isalpha()) + "." * 16
+        assert "".join(c for c in material if c.isalpha()) == "ABCDEFGH"
+        return "Completo"
+
+    monkeypatch.setattr(summarizer, "_ask", ask)
+    result = make_result([TranscriptSegment(i * 5, i * 5 + 2, "Un ejemplo") for i in range(8)])
+    assert "Completo" in summarizer.summarize(result, "Largo")
+    assert len(rounds) > 4
+
+
+def test_summary_stops_if_model_does_not_reduce_notes(monkeypatch, ollama):
+    monkeypatch.setattr(summarizer, "CHUNK_CHARS", 10)
+    monkeypatch.setattr(summarizer, "NOTES_CHARS", 25)
+    with pytest.raises(summarizer.SummaryError, match="condensar"):
+        summarizer.summarize(make_result([TranscriptSegment(0, 5, "Palabra " * 4)]), "Test")
+
+
 def _wait_summary(client, job_id, timeout=10):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:

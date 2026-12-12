@@ -32,13 +32,14 @@ export function useJobPolling() {
         failures = 0;
         dispatch({
           type: "UPDATE_STATUS",
+          jobId,
           status: job.status,
           stageMessage: job.stage_message,
           progressPercent: job.progress_percent,
           error: job.error,
         });
 
-        if (result) dispatch({ type: "SET_RESULT", result });
+        if (result) dispatch({ type: "SET_RESULT", jobId, result });
 
         if (!cancelled && !isTerminalStatus(job.status)) {
           timer = setTimeout(poll, POLL_INTERVAL_MS);
@@ -50,7 +51,7 @@ export function useJobPolling() {
             ? "El trabajo ya no está disponible. El servidor pudo reiniciarse. Puedes volver a transcribirlo."
             : error.message;
           dispatch({
-            type: "UPDATE_STATUS", status: "failed", stageMessage: message,
+            type: "UPDATE_STATUS", jobId, status: "failed", stageMessage: message,
             progressPercent: 0, error: { code: "job_unavailable", message },
           });
           return;
@@ -58,6 +59,7 @@ export function useJobPolling() {
         failures += 1;
         dispatch({
           type: "CONNECTION_ERROR",
+          jobId,
           message: "Se perdió la conexión con el servidor local. Reintentando automáticamente... Comprueba que VideoTranscriber siga abierto.",
         });
         timer = setTimeout(poll, Math.min(15_000, POLL_INTERVAL_MS * 2 ** Math.min(failures, 4)));

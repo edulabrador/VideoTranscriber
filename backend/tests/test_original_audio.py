@@ -137,6 +137,9 @@ class FakeYDL:
             raise self.error
         return self.info
 
+    def build_format_selector(self, format_id):
+        return format_id
+
     def process_ie_result(self, info, download=True):
         self.calls.append(("process", download))
         if self.error:
@@ -145,7 +148,7 @@ class FakeYDL:
             hook = self.params["progress_hooks"][0]
             hook({"status": "downloading", "total_bytes": 100, "downloaded_bytes": 50})
             hook({"status": "downloading", "total_bytes": 100, "downloaded_bytes": 75})
-        return info
+        return {**info, "format_id": getattr(self, "format_selector", None)}
 
     def prepare_filename(self, info):
         path = Path(self.params["outtmpl"].replace("%(id)s", info["id"]).replace("%(ext)s", "webm"))
@@ -171,6 +174,45 @@ def test_youtube_reuses_info_and_preserves_cookies(tmp_path, fake_ydl):
     assert instance.calls == [("extract", False), ("process", True)]
     assert instance.params["format"] == "orig-128"
     assert instance.params["cookiefile"] == str(cookie_file)
+
+
+@pytest.mark.parametrize("quality", ["compact", "balanced", "best"])
+def test_real_yt_dlp_uses_the_original_format_for_the_download(tmp_path, monkeypatch, quality):
+    """Run yt-dlp's actual selectors without network access or terminal changes."""
+    formats = [
+        audio("original", "es", "Spanish original", 48),
+        audio("described", "es", "Spanish audio description", 64),
+    ]
+    for fmt in formats:
+        fmt.update(url=f"https://example.invalid/{fmt['format_id']}.webm", ext="webm")
+    selected = []
+
+    def extract(ydl, url, download):
+        info = ydl.process_ie_result({
+            "id": "test", "title": "test", "formats": formats,
+            "extractor": "mock", "extractor_key": "mock",
+        }, download=False)
+        assert info["format_id"] == "described"  # The initial generic selector prefers it.
+        return info
+
+    def transfer(ydl, info):
+        selected.append(info["format_id"])
+        Path(ydl.prepare_filename(info)).write_bytes(b"audio")
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", extract)
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "process_info", transfer)
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "urlopen", lambda *_: pytest.fail("unexpected network"))
+    with patch("yt_dlp.YoutubeDL.windows_enable_vt_mode"):
+        result = download_media(YOUTUBE_URL, tmp_path, None, threading.Event(), audio_quality=quality)
+    assert selected == ["original"]
+    assert result.audio_format_id == selected[0]
+    assert result.audio_selection == "original"
+
+
+def test_unexpected_format_is_not_reported_as_original(tmp_path, fake_ydl, monkeypatch):
+    monkeypatch.setattr(fake_ydl, "build_format_selector", lambda *_: "dub-1")
+    with pytest.raises(DownloadError, match="no coincide"):
+        download_media(YOUTUBE_URL, tmp_path, None, threading.Event())
 
 
 @pytest.mark.parametrize("profile", ["compact", "balanced", "best"])

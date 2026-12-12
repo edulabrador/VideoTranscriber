@@ -4,7 +4,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { applyCobaltSecurity } from './apply-cobalt-security.mjs';
+import { applyCobaltSecurity, configureBuilds } from './apply-cobalt-security.mjs';
+
+test('configure native dependencies on new and previously incomplete installs', () => {
+  for (const input of ['packages:\n  - api\n',
+    'allowBuilds:\n  ffmpeg-static: set this to true or false\n  other: false\nnext: true\n']) {
+    const updated = configureBuilds(input);
+    assert.match(updated, /ffmpeg-static: true/);
+    assert.match(updated, /isolated-vm: true/);
+    assert.equal(configureBuilds(updated), updated);
+    if (input.includes('other')) assert.match(updated, /other: false/);
+  }
+  assert.match(configureBuilds('allowBuilds:\n  ffmpeg-static: false\n'), /ffmpeg-static: false/);
+});
 
 test('dependency patch is repeatable and preserves unrelated local settings', () => {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'cobalt-patch-test-'));

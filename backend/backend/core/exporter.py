@@ -1,4 +1,5 @@
 import json
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -11,13 +12,14 @@ from backend.core.transcriber import (
     TranscriptWord,
 )
 
-PROCESSING_VERSION = 2
+PROCESSING_VERSION = 3
 
 # A silence longer than this starts a new paragraph in TXT and Markdown.
 PARAGRAPH_PAUSE_SECONDS = 1.5
-# Common subtitle limits: two lines of about 42 characters, at most ~6 seconds on screen.
+# Common subtitle limits: two lines of up to 42 characters, at most ~6 seconds on screen.
 SUBTITLE_LINE_CHARS = 42
 SUBTITLE_MAX_LINES = 2
+SUBTITLE_CUE_CHARS = SUBTITLE_LINE_CHARS * SUBTITLE_MAX_LINES
 SUBTITLE_MAX_SECONDS = 6.0
 
 
@@ -92,31 +94,58 @@ def _timed_words(segment: TranscriptSegment) -> list[TranscriptWord]:
     return words
 
 
+def _line_break(text: str) -> int | None:
+    """Choose the most balanced space that leaves both lines within the limit."""
+    first = len(text) - SUBTITLE_LINE_CHARS - 1
+    middle = len(text) // 2
+    spaces = (i for i in range(first, SUBTITLE_LINE_CHARS + 1) if text[i] == " ")
+    return min(spaces, key=lambda i: abs(i - middle), default=None)
+
+
 def _wrap(text: str) -> str:
     if len(text) <= SUBTITLE_LINE_CHARS:
         return text
-    # Break at the space closest to the middle so both lines are balanced.
-    middle = len(text) // 2
-    spaces = [index for index, char in enumerate(text) if char == " "]
-    if not spaces:
-        return text
-    split = min(spaces, key=lambda index: abs(index - middle))
+    split = _line_break(text)
+    if split is None:  # A single long word or speaker label, with no suitable space.
+        return f"{text[:SUBTITLE_LINE_CHARS]}\n{text[SUBTITLE_LINE_CHARS:]}"
     return f"{text[:split]}\n{text[split + 1:]}"
 
 
-def subtitle_cues(segments: list[TranscriptSegment]) -> list[Cue]:
+def _cue_words(segment: TranscriptSegment, prefix: str) -> Iterator[TranscriptWord]:
+    """Keep normal timings and divide oversized tokens proportionally across cues."""
+    for word in _timed_words(segment):
+        if not prefix and len(word.word) <= SUBTITLE_CUE_CHARS:
+            yield word
+            continue
+        text = prefix + word.word
+        prefix = ""
+        start = word.start
+        for offset in range(0, len(text), SUBTITLE_CUE_CHARS):
+            part = text[offset:offset + SUBTITLE_CUE_CHARS]
+            fraction = (offset + len(part)) / len(text)
+            end = word.end if fraction == 1 else word.start + (word.end - word.start) * fraction
+            yield TranscriptWord(start, end, part)
+            start = end
+
+
+def subtitle_cues(segments: list[TranscriptSegment], *, speaker_labels: bool = False) -> list[Cue]:
     """Split Whisper segments into readable subtitle cues."""
-    max_chars = SUBTITLE_LINE_CHARS * SUBTITLE_MAX_LINES
     cues: list[Cue] = []
     for segment in segments:
+        # SRT speaker labels are visible. VTT voice annotations are markup.
+        changed = not cues or cues[-1].speaker != segment.speaker
+        prefix = f"[{segment.speaker}] " if speaker_labels and segment.speaker and changed else ""
         current: list[TranscriptWord] = []
-        for word in _timed_words(segment):
+        for word in _cue_words(segment, prefix):
             candidate = " ".join(w.word for w in [*current, word])
-            too_long = len(candidate) > max_chars
+            too_long = len(candidate) > SUBTITLE_CUE_CHARS or (
+                len(candidate) > SUBTITLE_LINE_CHARS and _line_break(candidate) is None
+            )
             too_slow = bool(current) and word.end - current[0].start > SUBTITLE_MAX_SECONDS
             if current and (too_long or too_slow):
                 cues.append(_cue(current, segment.speaker))
                 current = []
+                candidate = word.word
             current.append(word)
             if word.word.endswith((".", "?", "!", "…")) and len(candidate) > SUBTITLE_LINE_CHARS:
                 cues.append(_cue(current, segment.speaker))
@@ -130,16 +159,6 @@ def _cue(words: list[TranscriptWord], speaker: str | None) -> Cue:
     return Cue(words[0].start, words[-1].end, " ".join(w.word for w in words), speaker)
 
 
-def _speaker_changes(cues: list[Cue]) -> list[bool]:
-    """Whether each cue starts a new speaker turn, so names are not repeated on every cue."""
-    previous: str | None = None
-    changes = []
-    for cue in cues:
-        changes.append(cue.speaker is not None and cue.speaker != previous)
-        previous = cue.speaker
-    return changes
-
-
 def write_txt(result: TranscriptionResult, path: Path) -> Path:
     blocks = [_with_speaker(item) for item in paragraphs(result.segments)] or [result.text]
     atomic_write_text(path, "\n\n".join(blocks) + "\n")
@@ -148,12 +167,11 @@ def write_txt(result: TranscriptionResult, path: Path) -> Path:
 
 def write_srt(result: TranscriptionResult, path: Path) -> Path:
     lines: list[str] = []
-    cues = subtitle_cues(result.segments)
-    for i, (cue, changed) in enumerate(zip(cues, _speaker_changes(cues)), start=1):
+    cues = subtitle_cues(result.segments, speaker_labels=True)
+    for i, cue in enumerate(cues, start=1):
         lines.append(str(i))
         lines.append(f"{_timestamp(cue.start, ',')} --> {_timestamp(cue.end, ',')}")
-        text = _wrap(_cue_text(cue.text))
-        lines.append(f"[{cue.speaker}] {text}" if changed else text)
+        lines.append(_wrap(_cue_text(cue.text)))
         lines.append("")
     atomic_write_text(path, "\n".join(lines))
     return path
@@ -199,6 +217,7 @@ def write_all(
     title: str,
     created_at: str,
     audio_quality: str,
+    processing_version: int = PROCESSING_VERSION,
 ) -> None:
     write_txt(result, output_dir / "transcript.txt")
     write_srt(result, output_dir / "subtitles.srt")
@@ -211,6 +230,7 @@ def write_all(
         title=title,
         created_at=created_at,
         audio_quality=audio_quality,
+        processing_version=processing_version,
     )
 
 
@@ -222,6 +242,7 @@ def write_json(
     title: str,
     created_at: str,
     audio_quality: str = "best",
+    processing_version: int = PROCESSING_VERSION,
 ) -> Path:
     payload = {
         "source": source,
@@ -236,7 +257,7 @@ def write_json(
         "compute_type": result.compute_type,
         "batch_size": result.batch_size,
         "profile": result.profile,
-        "processing_version": PROCESSING_VERSION,
+        "processing_version": processing_version,
         "beam_size": result.beam_size,
         "audio_language": result.audio_language,
         "audio_format_id": result.audio_format_id,

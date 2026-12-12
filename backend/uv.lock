@@ -1844,6 +1844,7 @@ source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
     { name = "faster-whisper" },
+    { name = "filelock" },
     { name = "nvidia-cublas-cu12", marker = "sys_platform != 'darwin'" },
     { name = "nvidia-cudnn-cu12", marker = "sys_platform != 'darwin'" },
     { name = "onnxruntime" },
@@ -1870,6 +1871,7 @@ dev = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
     { name = "faster-whisper", specifier = ">=1.0.3" },
+    { name = "filelock", specifier = ">=4.2.1" },
     { name = "httpx2", marker = "extra == 'dev'", specifier = ">=2.16" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.13" },
     { name = "nvidia-cublas-cu12", marker = "sys_platform != 'darwin'", specifier = "==12.9.2.10" },

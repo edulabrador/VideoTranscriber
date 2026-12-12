@@ -50,8 +50,8 @@ before(async () => {
   ]);
   assert.equal(tone.status, 0, "FFmpeg is required");
   start(
-    "uv",
-    ["run", "--project", "backend", "python", "scripts/e2e_server.py"],
+    join(repo, "backend", ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python"),
+    ["scripts/e2e_server.py"],
     {
       cwd: repo,
       env: {
@@ -61,14 +61,15 @@ before(async () => {
         HISTORY_FILE: join(work, "history.json"),
         MODELS_DIR: join(work, "models"),
         COBALT_API_URL: "",
+        COOKIES_FILE: "",
+        DEVICE: "cpu",
       },
     },
   );
   start(
-    "pnpm",
+    process.execPath,
     [
-      "exec",
-      "vite",
+      join(web, "node_modules/vite/bin/vite.js"),
       "preview",
       "--host",
       "127.0.0.1",
@@ -92,7 +93,13 @@ before(async () => {
 
 after(async () => {
   await browser?.close();
-  for (const child of children) child.kill();
+  for (const child of children) {
+    if (child.exitCode !== null || !child.pid) continue;
+    if (process.platform === "win32") {
+      // The Windows virtual environment uses a launcher with a child interpreter.
+      spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
+    } else child.kill();
+  }
   rmSync(work, { recursive: true, force: true });
 });
 
@@ -180,7 +187,8 @@ test("upload, speakers, playback, search, editing, summary and library", async (
   });
   await page.getByRole("button", { name: /Guardar cambios/ }).click();
   assert.match(confirmation, /«Ana»/);
-  await page.getByRole("button", { name: "Cancelar", exact: true }).click();
+  page.once("dialog", (dialog) => void dialog.accept());
+  await page.getByRole("button", { name: "Descartar borrador" }).click();
   assert.deepEqual(
     await page.locator(".speaker-label").allInnerTexts(),
     ["Ana", "Hablante 2", "Ana", "Hablante 2", "Ana", "Hablante 2"].slice(

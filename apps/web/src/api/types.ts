@@ -73,6 +73,8 @@ export interface TranscriptSegment {
 }
 
 export interface TranscriptResult {
+  /** Opaque revision of the saved text and speakers, checked on every edit. */
+  revision: string;
   timings?: Record<string, number>;
   segments: TranscriptSegment[];
   language: string;
@@ -117,6 +119,7 @@ export interface SummaryStatus {
 
 export interface HistoryItem {
   id: string;
+  archived?: boolean;
   source_type: "url" | "file";
   source: string;
   title: string;
@@ -132,6 +135,11 @@ export interface HistoryItem {
     profile?: TranscriptionProfile;
     audio_quality?: AudioQuality;
   }) | null;
+}
+
+export interface HistoryPage {
+  items: HistoryItem[];
+  total: number;
 }
 
 export interface HealthResponse {

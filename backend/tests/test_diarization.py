@@ -54,6 +54,26 @@ def test_segment_in_a_gap_takes_the_nearest_speaker():
     assert labelled[0].speaker == "Hablante 1"
 
 
+@pytest.mark.parametrize("timed", [False, True])
+def test_speaker_time_is_summed_across_turns(timed):
+    turns = [SpeakerTurn(0, 4, 7), SpeakerTurn(4, 8, 3), SpeakerTurn(8, 11, 7)]
+    segments = [
+        TranscriptSegment(0, 1, "Hola."),
+        TranscriptSegment(1, 11, "Otra.", [TranscriptWord(1, 11, "Otra.")] if timed else []),
+    ]
+    assert [s.speaker for s in assign_speakers(segments, turns)] == ["Hablante 1", "Hablante 1"]
+
+
+def test_nested_turns_do_not_hide_the_long_turn_or_count_overlapping_time_twice():
+    turns = [SpeakerTurn(0, 10, 7), SpeakerTurn(2, 8, 4), SpeakerTurn(3, 9, 4),
+             SpeakerTurn(12, 14, 4)]
+    segments = [TranscriptSegment(0, 1, "A"), TranscriptSegment(0, 10, "A"),
+                TranscriptSegment(10.2, 10.3, "A"), TranscriptSegment(11.9, 12, "B")]
+    assert [s.speaker for s in assign_speakers(segments, turns)] == [
+        "Hablante 1", "Hablante 1", "Hablante 1", "Hablante 2",
+    ]
+
+
 def test_word_timings_split_a_segment_where_the_speaker_changes():
     words = [
         TranscriptWord(2.5, 3.0, "Hola,"), TranscriptWord(3.1, 3.6, "¿qué"),
@@ -193,10 +213,12 @@ def test_pipeline_runs_diarization_only_when_requested(tmp_path, monkeypatch, st
 
 
 def test_api_validates_and_caches_diarization_options(tmp_path, monkeypatch, store):
+    monkeypatch.setattr(settings, "temp_dir", tmp_path / "temp")
     monkeypatch.setattr(settings, "output_dir", store._output_dir)
     monkeypatch.setattr(routes, "history_store", store)
     monkeypatch.setattr(routes, "job_manager", JobManager())
-    monkeypatch.setattr(routes, "_run_job", Mock())
+    # Inspect the submitted options before scheduling, independently of worker order.
+    monkeypatch.setattr(routes, "_start_background", Mock())
     write_all(result_with([TranscriptSegment(0, 1, "Hola.")]), store._output_dir / "job_plain",
               source="https://youtu.be/abc", title="t", created_at="c", audio_quality="best")
     from backend.core.history import HistoryItem
@@ -211,7 +233,8 @@ def test_api_validates_and_caches_diarization_options(tmp_path, monkeypatch, sto
         upload = client.post("/api/jobs/upload", data={"diarize": "true", "num_speakers": "3"},
                              files={"file": ("a.wav", b"x", "audio/wav")})
         assert upload.status_code == 201
-    options = routes._run_job.call_args.args[4]
+    assert routes._start_background.call_args.args[0] == upload.json()["id"]
+    options = routes._start_background.call_args.args[4]
     assert options.diarize is True and options.num_speakers == 3
 
 

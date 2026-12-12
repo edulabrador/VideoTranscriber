@@ -58,6 +58,7 @@ records as `cancelled`.
 
 ## Adding a new export format
 
+Register the filename in `core/edit_transaction.py` so edits include it in rollback.
 Add a writer function to `backend/backend/core/exporter.py` (mirroring
 `write_txt`/`write_srt`/`write_json`), call it from `write_all` in the same
 file, add the extension to `_ALLOWED_EXPORT_FORMATS` in
@@ -97,11 +98,17 @@ downloads the models and a real four-speaker recording.
 ## Editing, playback and summaries
 
 `PATCH /api/jobs/{id}/transcript` applies text corrections and speaker names through
-`HistoryStore.update_transcript`, which rewrites every export with `write_all`, so the
-files on disk never disagree with what the UI shows. The pipeline keeps `audio.m4a`
+`HistoryStore.update_transcript`. The client sends `base_revision` for optimistic
+concurrency. A stale revision yields HTTP 409. The tab retains changed fields for
+review and recovery in session storage. The server stages all exports and records
+a pending edit before replacing them. The history write commits the edit. The next
+access recovers any interrupted operation under the inter-process lock.
+The pipeline keeps `audio.m4a`
 (mono AAC, ~20 MB/h) unless `KEEP_AUDIO=false`; `GET /api/jobs/{id}/audio` serves it
 with Range support. `summarizer.py` talks to Ollama over its HTTP API and splits long
-transcripts into chunks of `CHUNK_CHARS`. Summaries run in the background:
+transcripts into chunks of `CHUNK_CHARS`. It reduces consecutive groups of notes
+until the material fits `NOTES_CHARS`, stopping if the model fails to condense them.
+Summaries run in the background.
 `POST /api/jobs/{id}/summary` starts one (202, never two at once for the same job),
 `GET` reports its state and progress message and `DELETE` cancels it between chunks.
 The result carries `summary_outdated` when the transcript was edited after the summary.
@@ -116,6 +123,17 @@ its thread pool instead of on the event loop. `pipeline.PreparationSlots` limits
 concurrent downloads and conversions (`MAX_CONCURRENT_DOWNLOADS`). On the CPU, speaker
 identification keeps the transcription slot; after a GPU transcription it takes a
 separate slot so the GPU is free for the next job.
+
+The worker pool allows one transcription plus up to `MAX_CONCURRENT_DOWNLOADS`
+other jobs (64 workers maximum). Queued uploads retain a file lock until their
+worker exits or cancellation cleans up. Startup only reclaims unlocked folders.
+
+`GET /api/history/page` accepts `q`, `offset` and `limit` (1 to 100), returning
+`items` and `total`. The existing list endpoint remains available. The first page
+warms a process-local SQLite substring index after sending the response. A search
+reconciles file revisions against the history snapshot, including edits from other
+processes. Previous edited or summarised versions are archived outside the active
+history quota and excluded from automatic cache reuse.
 
 `core/fileio.py` provides atomic writes (temporary file, `fsync`, rename) and an
 inter-process file lock. `HistoryStore` uses both, so the server and the CLI can write

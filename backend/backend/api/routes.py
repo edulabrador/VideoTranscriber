@@ -1,6 +1,6 @@
 import json
 import logging
-import shutil
+import mimetypes
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import PureWindowsPath
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
 from pydantic import ValidationError
 
@@ -16,6 +16,7 @@ from backend.api.schemas import (
     CreateJobFromUrlRequest,
     HealthResponse,
     HistoryItemSchema,
+    HistoryPageSchema,
     JobErrorPayload,
     JobResponse,
     JobStatusResponse,
@@ -30,11 +31,13 @@ from backend.api.schemas import (
 from backend.config import settings
 from backend.core.audio import check_ffmpeg_available
 from backend.core.downloader import AudioQuality
+from backend.core.edit_transaction import RevisionConflict
 from backend.core.errors import JobCancelledError, TranscriberError, UnsupportedURLError
 from backend.core.exporter import read_json
 from backend.core.fileio import atomic_write_text
 from backend.core.history import HistoryItem, _source_key, history_store
 from backend.core.job_manager import JobRecord, JobStatus, job_manager
+from backend.core.job_temp import JobTemp
 from backend.core.model_manager import (
     get_gpu_memory_mb,
     model_cache,
@@ -71,29 +74,65 @@ _MEDIA_EXTENSIONS = {
     ".weba", ".webm", ".wma", ".wmv", ".3gp",
 }
 _TERMINAL = {"completed", "failed", "cancelled"}
-# Jobs get their own threads. Each one holds a thread while it waits in the queue,
-# so sharing asyncio's default pool (cpu_count + 4 threads) let a long queue block
-# every other to_thread call: editing, summaries, freeing idle models.
-_JOB_EXECUTOR = ThreadPoolExecutor(max_workers=64, thread_name_prefix="transcription-job")
 
 
-def _log_unexpected(future: Future) -> None:
-    if not future.cancelled() and (error := future.exception()) is not None:
-        logger.error("Un trabajo terminó con un error inesperado", exc_info=error)
+def _job_executor(preparations: int) -> ThreadPoolExecutor:
+    # One worker for the transcription and one per preparation slot. A worker
+    # owns the job through export, bounding prepared media even when Whisper is slow.
+    return ThreadPoolExecutor(
+        max_workers=min(64, preparations + 1), thread_name_prefix="transcription-job",
+    )
+
+
+_JOB_EXECUTOR = _job_executor(settings.max_concurrent_downloads)
+_JOB_FUTURES: dict[str, Future[None]] = {}
+_FUTURES_LOCK = threading.Lock()
+
+
+def _cancel_pending(job_id: str) -> None:
+    with _FUTURES_LOCK:
+        future = _JOB_FUTURES.get(job_id)
+    if future is not None:
+        # cancel runs the completion callback synchronously, outside the lock.
+        future.cancel()
 
 
 def _start_background(job_id: str, source: Source, profile: TranscriptionProfile,
                       audio_quality: AudioQuality, options: TranscriptionOptions,
                       replaces: str | None = None) -> None:
+    manager = job_manager
+    job = manager.get_job(job_id)
+
+    def finished(future: Future[None]) -> None:
+        with _FUTURES_LOCK:
+            _JOB_FUTURES.pop(job_id, None)
+        if future.cancelled():
+            # The worker never ran, so the pipeline cannot clean up the upload.
+            if isinstance(source, FileSource) and source.upload:
+                source.upload.cleanup()
+            error = JobCancelledError()
+            manager.set_error(job_id, error.code, error.message, status="cancelled")
+        elif (exc := future.exception()) is not None:
+            logger.error("Un trabajo terminó con un error inesperado", exc_info=exc)
+
     future = _JOB_EXECUTOR.submit(
         _run_job, job_id, source, profile, audio_quality, options, replaces,
     )
-    future.add_done_callback(_log_unexpected)
+    with _FUTURES_LOCK:
+        _JOB_FUTURES[job_id] = future
+    future.add_done_callback(finished)
+    # A cancel request may have raced with submission or the upload itself.
+    if job is not None and job.cancel_event.is_set():
+        future.cancel()
 
 
 def shutdown() -> None:
     """Stop running work quickly when the server closes."""
     job_manager.cancel_all()
+    with _FUTURES_LOCK:
+        pending = list(_JOB_FUTURES.values())
+    for future in pending:
+        future.cancel()
     with _SUMMARY_LOCK:
         for task in _SUMMARY_TASKS.values():
             task.cancel_event.set()
@@ -157,6 +196,8 @@ def _run_job(
             profile=profile,
             audio_quality=audio_quality,
             options=options,
+            replaces=replaces,
+            on_retired=job_manager.remove_job,
         )
     except TranscriberError as exc:
         status: JobStatus = "cancelled" if exc.code == "cancelled" else "failed"
@@ -176,14 +217,6 @@ def _run_job(
         return
 
     job_manager.set_result(job_id, result)
-    if replaces and replaces != job_id:
-        # "Volver a transcribir" replaces the earlier result instead of duplicating it.
-        try:
-            if history_store.delete_entry(replaces, delete_files=True):
-                job_manager.remove_job(replaces)
-        except OSError:
-            # Some file is in use; the earlier result stays complete and can be deleted later.
-            logger.warning("No se pudo eliminar el resultado anterior %s", replaces, exc_info=True)
 
 
 def _dedup_key(url: str, profile: str, audio_quality: str, options: TranscriptionOptions) -> str:
@@ -203,7 +236,7 @@ def create_job_from_url(payload: CreateJobFromUrlRequest) -> JobResponse:
 
     options = payload.to_options()
     cached = history_store.find_cached(
-        payload.url, payload.profile, payload.audio_quality, options
+        payload.url, payload.profile, payload.audio_quality, options, payload.force,
     )
     replaces = cached[0] if cached and payload.force else None
     if cached and not payload.force:
@@ -242,7 +275,7 @@ async def create_job_from_upload(
     num_speakers: Annotated[int | None, Form()] = None,
 ) -> JobResponse:
     job = None
-    upload_dir = None
+    upload = None
     try:
         try:
             options = TranscriptionOptionsSchema(
@@ -258,10 +291,10 @@ async def create_job_from_upload(
             raise HTTPException(status_code=413, detail="El archivo supera el tamaño permitido")
         original_name = PureWindowsPath(file.filename or "archivo subido").name
         job = job_manager.create_job(source=original_name)
-        upload_dir = settings.temp_dir / job.id
-        upload_dir.mkdir(parents=True, exist_ok=True)
+        upload = JobTemp(settings.temp_dir / job.id)
+        upload.create()
         # Never use a client-supplied filename as a filesystem path.
-        dest_path = upload_dir / "upload.media"
+        dest_path = upload.path / "upload.media"
         size = 0
         with dest_path.open("wb") as output:
             while chunk := await file.read(1024 * 1024):
@@ -271,17 +304,17 @@ async def create_job_from_upload(
                 output.write(chunk)
         if not size:
             raise HTTPException(status_code=400, detail="El archivo está vacío")
+        await file.close()
+        source = FileSource(path=dest_path, original_name=original_name, upload=upload)
+        _start_background(job.id, source, profile, "best", options)
     except BaseException:
-        if upload_dir is not None:
-            shutil.rmtree(upload_dir, ignore_errors=True)
+        if upload is not None:
+            upload.cleanup()
         if job is not None:
             job_manager.set_error(job.id, "upload_failed", "No se pudo guardar el archivo subido")
-        raise
-    finally:
         await file.close()
+        raise
 
-    source = FileSource(path=dest_path, original_name=original_name)
-    _start_background(job.id, source, profile, "best", options)
     return JobResponse(id=job.id, status=job.status)
 
 
@@ -328,6 +361,7 @@ def cancel_job(job_id: str) -> JobResponse:
     if job.status in _TERMINAL:
         raise HTTPException(status_code=409, detail="La transcripción ya ha terminado")
     job_manager.request_cancel(job_id)
+    _cancel_pending(job_id)
     return JobResponse(id=job.id, status=job.status)
 
 
@@ -514,12 +548,23 @@ def edit_transcript(job_id: str, payload: TranscriptEditRequest) -> TranscriptRe
             job_id,
             {edit.index: edit.text for edit in payload.segments},
             payload.speakers,
+            base_revision=payload.base_revision,
+            on_saved=lambda saved: job_manager.set_result(
+                job_id, saved, "Transcripción corregida.",
+            ),
         )
+    except RevisionConflict as exc:
+        raise HTTPException(
+            status_code=409, detail="El texto ha cambiado. Revisa la versión actual antes de guardar.",
+        ) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=503, detail="No se pudo guardar. Comprueba el espacio y cierra los archivos abiertos.",
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if result is None:
         raise HTTPException(status_code=404, detail="No se encontró la transcripción")
-    job_manager.set_result(job_id, result, "Transcripción corregida.")
     return _result_schema(result, _has_audio(job_id), *_summary(job_id))
 
 
@@ -528,6 +573,7 @@ def _result_schema(
     summary_outdated: bool = False,
 ) -> TranscriptResultSchema:
     return TranscriptResultSchema(
+        revision=result.revision,
         has_audio=has_audio,
         summary=summary,
         summary_outdated=summary_outdated,
@@ -578,15 +624,30 @@ def download_export(job_id: str, fmt: str) -> Response:
             markdown, media_type="text/markdown",
             headers={"Content-Disposition": f'attachment; filename="{SUMMARY_FILE}"'},
         )
-    path = settings.output_dir / job_id / filename
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="No se encontró el archivo")
-    return FileResponse(path, filename=filename)
+    try:
+        content = history_store.read_export(job_id, filename)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="No se encontró el archivo") from exc
+    return Response(
+        content, media_type=mimetypes.guess_type(filename)[0] or "application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get("/history", response_model=list[HistoryItemSchema])
 def list_history(q: str = "") -> list[dict]:
     return history_store.list_entries(q)
+
+
+@router.get("/history/page", response_model=HistoryPageSchema)
+def history_page(
+    background_tasks: BackgroundTasks,
+    q: str = "", offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100),
+) -> dict:
+    items, total = history_store.page(q, offset, limit)
+    if offset == 0 and not q and total:
+        background_tasks.add_task(history_store.warm_search)
+    return {"items": items, "total": total}
 
 
 @router.delete("/history/{item_id}", status_code=204)

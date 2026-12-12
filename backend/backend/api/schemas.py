@@ -45,6 +45,7 @@ SpeakerName = Annotated[str, Field(min_length=1, max_length=60, pattern=r"^[^\r\
 
 
 class TranscriptEditRequest(BaseModel):
+    base_revision: str | None = Field(default=None, max_length=64)
     segments: list[SegmentEdit] = Field(default_factory=list, max_length=20000)
     speakers: dict[str, SpeakerName] = Field(default_factory=dict, max_length=50)
 
@@ -85,6 +86,7 @@ class TranscriptSegmentSchema(BaseModel):
 
 
 class TranscriptResultSchema(BaseModel):
+    revision: str
     timings: dict[str, float] = Field(default_factory=dict)
     segments: list[TranscriptSegmentSchema]
     language: str
@@ -115,6 +117,7 @@ class TranscriptResultSchema(BaseModel):
 
 
 class HistoryItemSchema(BaseModel):
+    archived: bool = False
     id: str
     source_type: str
     source: str
@@ -127,6 +130,11 @@ class HistoryItemSchema(BaseModel):
     status: Literal["completed", "failed"] = "completed"
     error: str | None = None
     retry: dict | None = None
+
+
+class HistoryPageSchema(BaseModel):
+    items: list[HistoryItemSchema]
+    total: int
 
 
 class SummaryStatusResponse(BaseModel):

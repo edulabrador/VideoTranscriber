@@ -4,6 +4,7 @@ import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
 from typing import Literal
 from urllib.error import HTTPError, URLError
@@ -174,7 +175,9 @@ def download_media(
             if validators.is_youtube_url(url):
                 format_id, reason = _pick_original_audio_format(info, audio_quality)
                 if format_id:
+                    # yt-dlp compiled its initial selector when YoutubeDL was constructed.
                     ydl.params["format"] = format_id
+                    ydl.format_selector = ydl.build_format_selector(format_id)
                     selected = next(
                         fmt for fmt in info["formats"]
                         if isinstance(fmt, dict) and fmt.get("format_id") == format_id
@@ -191,6 +194,8 @@ def download_media(
                     if format_id else " · audio: pista por defecto, no identificada"
                 )
                 info = ydl.process_ie_result(info, download=True)
+                if format_id and info.get("format_id") != format_id:
+                    raise DownloadError("La pista descargada no coincide con el audio original")
                 if not format_id:
                     _LOGGER.warning(
                         "No se pudo identificar el audio original, se usa el comportamiento "
@@ -318,7 +323,7 @@ def _download_with_cobalt(
     try:
         with urlopen(media_url, timeout=60) as response, media_path.open("wb") as output:
             total_header = response.headers.get("Content-Length")
-            total = int(total_header) if total_header and total_header.isdigit() else 0
+            total = int(total_header) if total_header and total_header.isdigit() else None
             downloaded = 0
 
             while chunk := response.read(1024 * 1024):
@@ -335,13 +340,17 @@ def _download_with_cobalt(
     except JobCancelledError:
         media_path.unlink(missing_ok=True)
         raise
-    except (HTTPError, URLError, TimeoutError, OSError) as exc:
+    except (HTTPException, OSError) as exc:
         media_path.unlink(missing_ok=True)
         raise DownloadError(
             f"Cobalt encontró el vídeo, pero falló la descarga: {exc}"
         ) from exc
 
-    if media_path.stat().st_size == 0:
+    # A sized HTTPResponse.read() can return EOF without raising IncompleteRead.
+    if total is not None and downloaded != total:
+        media_path.unlink(missing_ok=True)
+        raise DownloadError(f"Descarga incompleta de Cobalt: {downloaded} de {total} bytes")
+    if not downloaded:
         media_path.unlink(missing_ok=True)
         if download_mode == "audio":
             return _download_with_cobalt(

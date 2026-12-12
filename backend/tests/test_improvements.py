@@ -1,5 +1,7 @@
+import re
 import threading
 import time
+from html import unescape
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -20,6 +22,7 @@ from backend.core.exporter import (
     subtitle_cues,
     write_all,
     write_markdown,
+    write_srt,
     write_txt,
     write_vtt,
 )
@@ -94,9 +97,47 @@ def test_cues_follow_real_word_timings_when_present():
     assert [(c.start, c.end, c.text) for c in cues] == [(0, 0.5, "Hola"), (9, 9.5, "mundo")]
 
 
+def test_oversized_word_has_continuous_cues_inside_its_original_timestamps():
+    word = TranscriptWord(1, 4, "x" * 200)
+    cues = subtitle_cues([TranscriptSegment(0, 9, word.word, [word])])
+    assert "".join(c.text for c in cues) == word.word
+    assert cues[0].start == 1 and cues[-1].end == 4
+    assert all(c.start < c.end for c in cues)
+    assert all(c.end == following.start for c, following in zip(cues, cues[1:]))
+
+
 def test_vtt_header_and_timestamps(tmp_path):
     vtt = write_vtt(make_result([TranscriptSegment(1.5, 3, "Hola.")]), tmp_path / "s.vtt")
     assert vtt.read_text(encoding="utf-8") == "WEBVTT\n\n00:00:01.500 --> 00:00:03.000\nHola.\n"
+
+
+@pytest.mark.parametrize("writer", [write_srt, write_vtt])
+@pytest.mark.parametrize("speaker,text", [
+    (None, " ".join(["a" * 25, "b" * 25, "c" * 25])),
+    ("Hablante 1", "Esto es un texto con varias palabras para comprobar el límite de ancho."),
+    ("A" * 60, "x" * 173 + " más texto <a> & detalles"),
+])
+def test_subtitles_fit_two_lines_including_visible_speaker(tmp_path, writer, speaker, text):
+    result = make_result([TranscriptSegment(1, 5, text, speaker=speaker)])
+    output = writer(result, tmp_path / "subtitles").read_text(encoding="utf-8")
+    blocks = output.strip().split("\n\n")
+    if writer is write_vtt:
+        assert blocks.pop(0) == "WEBVTT"
+    visible = []
+    for block in blocks:
+        lines = block.splitlines()
+        if writer is write_srt:
+            assert lines.pop(0).isdigit()
+        assert " --> " in lines.pop(0)
+        if writer is write_vtt:
+            if speaker:
+                assert lines[0].startswith(f"<v {speaker}>")
+            lines = [unescape(re.sub(r"^<v [^>]+>", "", line)) for line in lines]
+        assert 1 <= len(lines) <= 2
+        assert all(1 <= len(line) <= 42 for line in lines)
+        visible.extend(lines)
+    prefix = f"[{speaker}] " if writer is write_srt and speaker else ""
+    assert "".join("".join(visible).split()) == "".join((prefix + text).split())
 
 
 def test_options_round_trip_through_json(tmp_path):

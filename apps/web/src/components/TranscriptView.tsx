@@ -1,8 +1,9 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { downloadFileUrl, patchJson } from "../api/client";
+import { ApiError, downloadFileUrl, getJson, patchJson } from "../api/client";
 import type { TranscriptResult, TranscriptSegment } from "../api/types";
 import { useJobContext } from "../context/JobContext";
+import { hasChanges, readDraft, removeDraft, writeDraft, type TranscriptDraft } from "../lib/drafts";
 import {
   copyableText,
   highlightParts,
@@ -64,6 +65,7 @@ interface SegmentRowProps {
   canSeek: boolean;
   videoId: string | null;
   editing: boolean;
+  saving: boolean;
   draft: string | undefined;
   query: string;
   onSeek: (seconds: number) => void;
@@ -86,6 +88,7 @@ const SegmentRow = memo(function SegmentRow({
   canSeek,
   videoId,
   editing,
+  saving,
   draft,
   query,
   onSeek,
@@ -133,6 +136,7 @@ const SegmentRow = memo(function SegmentRow({
       {editing ? (
         <textarea
           className="segment-editor"
+          readOnly={saving}
           value={text}
           rows={Math.max(1, Math.ceil(text.length / 70))}
           onChange={(event) => onDraft(index, event.target.value)}
@@ -147,6 +151,43 @@ const SegmentRow = memo(function SegmentRow({
   );
 });
 
+function DraftConflict({ draft, result, accept }: {
+  draft: TranscriptDraft;
+  result: TranscriptResult;
+  accept: () => void;
+}) {
+  const changedTexts = Object.entries(draft.texts);
+  const changedNames = Object.entries(draft.names);
+  const currentNames = speakers(result);
+  const compatible = changedTexts.every(([index]) => result.segments[Number(index)])
+    && changedNames.every(([name]) => currentNames.includes(name));
+  return (
+    <div className="message warning draft-conflict" role="alert">
+      <strong>La transcripción cambió mientras la corregías.</strong>
+      <p>Tu borrador sigue aquí. Revisa las diferencias antes de guardar.</p>
+      {changedTexts.map(([index, text]) => {
+        const segment = result.segments[Number(index)];
+        return (
+          <div key={index}>
+            <p><b>{segment && formatTimestamp(segment.start)} · Guardado</b> {segment?.text ?? "Fragmento eliminado"}</p>
+            <p><b>Tu borrador</b> {text || "(vacío)"}</p>
+          </div>
+        );
+      })}
+      {changedNames.map(([name, value]) => (
+        <p key={name}><b>Nombre en tu borrador</b> {name} → {value}</p>
+      ))}
+      {compatible ? (
+        <button type="button" className="secondary-button" onClick={accept}>
+          Revisar mis cambios sobre la última versión
+        </button>
+      ) : (
+        <p>Cambiaron los fragmentos o los hablantes. Copia tus correcciones antes de descartar el borrador.</p>
+      )}
+    </div>
+  );
+}
+
 export function TranscriptView({
   jobId,
   result,
@@ -157,15 +198,23 @@ export function TranscriptView({
   const { dispatch } = useJobContext();
   const [showTimestamps, setShowTimestamps] = useState(true);
   const [query, setQuery] = useState("");
-  const [editing, setEditing] = useState(false);
-  const [texts, setTexts] = useState<Record<number, string>>({});
-  const [names, setNames] = useState<Record<string, string>>({});
+  // App keys this editor by jobId. A new selection recovers only its own edits.
+  const [draft, setDraft] = useState(() => readDraft(jobId));
+  const [restored, setRestored] = useState(Boolean(draft));
+  const [memoryOnly, setMemoryOnly] = useState(false);
+  const editing = draft !== null;
+  const dirty = editing && hasChanges(draft);
+  const conflict = editing && draft.baseRevision !== result.revision;
   const [saving, setSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
   const [playing, setPlaying] = useState(-1);
   const audio = useRef<HTMLAudioElement>(null);
   const textBox = useRef<HTMLDivElement>(null);
   const speakerNames = useMemo(() => speakers(result), [result]);
+  const names = useMemo(() => ({
+    ...Object.fromEntries(speakerNames.map((name) => [name, name])),
+    ...draft?.names,
+  }), [speakerNames, draft?.names]);
   const videoId = useMemo(
     () => (result.source ? youtubeVideoId(result.source) : null),
     [result.source],
@@ -192,11 +241,11 @@ export function TranscriptView({
       ?.scrollIntoView({ block: "center", behavior: "smooth" });
   }, [matches, matchCursor]);
 
-  // Leaving edit mode or opening another transcript discards drafts.
   useEffect(() => {
-    setEditing(false);
-    setPlaying(-1);
-  }, [jobId]);
+    if (!draft) return;
+    if (dirty) setMemoryOnly(!writeDraft(jobId, draft));
+    else removeDraft(jobId);
+  }, [jobId, draft, dirty]);
 
   useEffect(() => {
     if (playing < 0 || audio.current?.paused) return;
@@ -206,25 +255,31 @@ export function TranscriptView({
   }, [playing]);
 
   const startEditing = () => {
-    setTexts(
-      Object.fromEntries(
-        result.segments.map((segment, index) => [index, segment.text]),
-      ),
-    );
-    setNames(Object.fromEntries(speakerNames.map((name) => [name, name])));
+    setDraft({ baseRevision: result.revision, texts: {}, names: {} });
+    setRestored(false);
+    setPlaying(-1);
     setEditError(null);
-    setEditing(true);
+  };
+
+  const discard = () => {
+    if (dirty && !window.confirm("¿Descartar las correcciones sin guardar?")) return;
+    removeDraft(jobId);
+    setDraft(null);
+    setEditError(null);
   };
 
   const save = async () => {
+    if (!draft || conflict || saving) return;
     const problem = Object.values(names).map(speakerNameProblem).find(Boolean);
     if (problem) {
       setEditError(problem);
       return;
     }
-    const changes = transcriptEdits(result, texts, names);
+    const changes = transcriptEdits(result, draft.texts, names);
     if (!changes.segments.length && !Object.keys(changes.speakers).length) {
-      setEditing(false);
+      removeDraft(jobId);
+      setDraft(null);
+      setEditError(null);
       return;
     }
     const merged = mergedSpeakerNames(speakerNames, names);
@@ -239,16 +294,32 @@ export function TranscriptView({
     }
     setSaving(true);
     setEditError(null);
+    const baseRevision = draft.baseRevision;
+    const apply = (updated: TranscriptResult) => {
+      dispatch({ type: "SET_RESULT", jobId, baseRevision, result: updated });
+      window.dispatchEvent(new Event(HISTORY_CHANGED_EVENT));
+    };
     try {
       const updated = await patchJson<TranscriptResult>(
         `/api/jobs/${jobId}/transcript`,
-        changes,
+        { ...changes, base_revision: baseRevision },
       );
-      dispatch({ type: "SET_RESULT", result: updated });
-      // The library preview and word count come from the files just rewritten.
-      window.dispatchEvent(new Event(HISTORY_CHANGED_EVENT));
-      setEditing(false);
+      removeDraft(jobId, draft);
+      apply(updated);
+      setDraft(null);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        try {
+          // Show the actual saved text alongside the draft. Never retry a write automatically.
+          const current = await getJson<TranscriptResult>(`/api/jobs/${jobId}/result`);
+          if (current.revision !== baseRevision) {
+            apply(current);
+            return;
+          }
+        } catch { /* Leave edits untouched if refreshing the saved version failed. */ }
+        setEditError(`${err.message} Tu borrador sigue aquí.`);
+        return;
+      }
       setEditError(
         err instanceof Error
           ? err.message
@@ -266,8 +337,13 @@ export function TranscriptView({
   }, []);
 
   const updateDraft = useCallback((index: number, text: string) => {
-    setTexts((current) => ({ ...current, [index]: text }));
-  }, []);
+    setDraft((current) => {
+      if (!current) return null;
+      const texts = { ...current.texts, [index]: text };
+      if (text === result.segments[index].text) delete texts[index];
+      return { ...current, texts };
+    });
+  }, [result.segments]);
 
   const currentMatch = matches.length ? matches[matchCursor % matches.length] : -1;
 
@@ -364,6 +440,21 @@ export function TranscriptView({
           Mostrar tiempos
         </label>
       </div>
+      {conflict ? (
+        <DraftConflict
+          draft={draft}
+          result={result}
+          accept={() => setDraft({ ...draft, baseRevision: result.revision })}
+        />
+      ) : dirty && (
+        <p role="status" className={memoryOnly ? "message warning" : "draft-notice"}>
+          {memoryOnly
+            ? "El borrador solo está en memoria. Guarda los cambios antes de recargar o cerrar la pestaña."
+            : restored
+              ? "Hemos recuperado el borrador de esta pestaña. Revisa y guarda los cambios."
+              : "Borrador en esta pestaña. Guarda los cambios antes de cerrarla."}
+        </p>
+      )}
       {editing && speakerNames.length > 0 && (
         <div className="speaker-names">
           <span className="field-label">Nombres de los hablantes</span>
@@ -375,11 +466,14 @@ export function TranscriptView({
               <span className="speaker-label">{name}</span>
               <input
                 className="text-field"
+                readOnly={saving || conflict}
                 value={names[name] ?? name}
                 maxLength={60}
-                onChange={(event) =>
-                  setNames({ ...names, [name]: event.target.value })
-                }
+                onChange={(event) => {
+                  const changed = { ...draft.names, [name]: event.target.value };
+                  if (changed[name] === name) delete changed[name];
+                  setDraft({ ...draft, names: changed });
+                }}
                 aria-label={`Nombre para ${name}`}
               />
             </label>
@@ -411,7 +505,8 @@ export function TranscriptView({
                 canSeek={Boolean(result.has_audio)}
                 videoId={videoId}
                 editing={editing}
-                draft={editing ? texts[index] : undefined}
+                saving={saving || conflict}
+                draft={draft?.texts[index]}
                 query={editing ? "" : query}
                 onSeek={seek}
                 onDraft={updateDraft}
@@ -434,7 +529,7 @@ export function TranscriptView({
               type="button"
               className="primary-button"
               onClick={save}
-              disabled={saving}
+              disabled={saving || conflict}
             >
               <span>{saving ? "Guardando..." : "Guardar cambios"}</span>
               <Icon name="check" size={16} />
@@ -442,10 +537,10 @@ export function TranscriptView({
             <button
               type="button"
               className="secondary-button"
-              onClick={() => setEditing(false)}
+              onClick={discard}
               disabled={saving}
             >
-              Cancelar
+              {dirty ? "Descartar borrador" : "Cancelar"}
             </button>
           </div>
         ) : (
@@ -477,6 +572,8 @@ export function TranscriptView({
           onSummary={(markdown, outdated) =>
             dispatch({
               type: "SET_RESULT",
+              jobId,
+              baseRevision: result.revision,
               result: { ...result, summary: markdown, summary_outdated: outdated },
             })
           }

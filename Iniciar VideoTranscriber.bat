@@ -50,8 +50,8 @@ if not exist "services\cobalt\api\.env" (
   >>"services\cobalt\api\.env" echo API_LISTEN_ADDRESS=127.0.0.1
 )
 
-rem Sync on every start so updates pulled with git also install their new
-rem dependencies. When nothing changed, both commands finish in a moment.
+rem Sync all three projects on every start. Cobalt has a separate lockfile,
+rem which can change when the dependency patch above is applied.
 echo Comprobando el motor de transcripcion...
 uv sync --project backend --locked
 if errorlevel 1 goto startup_error
@@ -60,11 +60,11 @@ echo Comprobando la interfaz...
 call %PNPM% install --frozen-lockfile --prefer-offline
 if errorlevel 1 goto startup_error
 
-if not exist "services\cobalt\node_modules" (
-  echo Instalando el componente de TikTok...
-  call %PNPM% --dir services\cobalt install --frozen-lockfile
-  if errorlevel 1 goto startup_error
-)
+echo Comprobando el componente de TikTok...
+call %PNPM% --dir services\cobalt install --frozen-lockfile --prefer-offline
+if errorlevel 1 goto startup_error
+node -e "const r=require('module').createRequire(require('path').resolve('services/cobalt/api/src/cobalt.js')); r('isolated-vm'); require('child_process').execFileSync(r('ffmpeg-static'),['-version'],{stdio:'ignore',windowsHide:true})"
+if errorlevel 1 goto startup_error
 
 if /I "%~1"=="--check" (
   echo Todo esta preparado para iniciar.

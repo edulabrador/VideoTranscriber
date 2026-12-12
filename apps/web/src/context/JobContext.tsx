@@ -1,19 +1,15 @@
 import { createContext, useContext, useEffect, useReducer, type Dispatch, type ReactNode } from "react";
 
 import { JOB_STORAGE_KEY, reducer, restoreJob, type JobAction, type JobState } from "./jobState";
+import { preferences } from "../lib/preferences";
 
 const JobContext = createContext<{ state: JobState; dispatch: Dispatch<JobAction> } | null>(null);
 
 export function JobProvider({ children }: { children: ReactNode }) {
-  const [state, dispatch] = useReducer(reducer, undefined, () => restoreJob(window.localStorage));
+  const [state, dispatch] = useReducer(reducer, undefined, () => restoreJob(preferences));
   useEffect(() => {
-    try {
-      if (state.jobId && state.status !== "failed" && state.status !== "cancelled") {
-        localStorage.setItem(JOB_STORAGE_KEY, state.jobId);
-      } else {
-        localStorage.removeItem(JOB_STORAGE_KEY);
-      }
-    } catch { /* Transcription still works without browser storage. */ }
+    const unavailable = state.status === "failed" || state.status === "cancelled";
+    preferences.setItem(JOB_STORAGE_KEY, unavailable ? null : state.jobId);
   }, [state.jobId, state.status]);
   return <JobContext.Provider value={{ state, dispatch }}>{children}</JobContext.Provider>;
 }

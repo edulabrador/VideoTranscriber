@@ -161,31 +161,39 @@ def test_queued_jobs_do_not_starve_other_background_calls(api, monkeypatch):
         gate.set()
 
 
-def test_downloads_are_limited_while_the_rest_wait_their_turn(monkeypatch):
+def test_downloads_are_limited_while_the_rest_wait_their_turn():
     slots = pipeline.PreparationSlots(2)
     cancel = threading.Event()
-    active, peak = [0], [0]
+    at_capacity = threading.Event()
+    waiting = threading.Event()
+    release = threading.Event()
+    active = peak = 0
     lock = threading.Lock()
-    waited = []
 
-    def job(index):
-        slots.acquire(cancel, lambda: waited.append(index))
+    def job():
+        nonlocal active, peak
+        slots.acquire(cancel, waiting.set)
         try:
             with lock:
-                active[0] += 1
-                peak[0] = max(peak[0], active[0])
-            time.sleep(0.05)
+                active += 1
+                peak = max(peak, active)
+                if active == 2:
+                    at_capacity.set()
+            assert release.wait(15)
             with lock:
-                active[0] -= 1
+                active -= 1
         finally:
             slots.release()
 
-    threads = [threading.Thread(target=job, args=(index,)) for index in range(6)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    assert peak[0] == 2 and waited
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        jobs = [pool.submit(job) for _ in range(6)]
+        try:
+            assert at_capacity.wait(5) and waiting.wait(5)
+        finally:
+            release.set()
+        for future in jobs:
+            future.result(timeout=5)
+    assert peak == 2
 
 
 def test_waiting_for_a_download_slot_can_be_cancelled():

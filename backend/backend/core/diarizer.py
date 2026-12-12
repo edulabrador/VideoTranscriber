@@ -11,6 +11,7 @@ import shutil
 import tarfile
 import tempfile
 import threading
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -161,19 +162,45 @@ def diarize(
     return [SpeakerTurn(float(turn.start), float(turn.end), int(turn.speaker)) for turn in result]
 
 
-def _overlap(start: float, end: float, turn: SpeakerTurn) -> float:
-    return max(0.0, min(end, turn.end) - max(start, turn.start))
+class _SpeakerIndex:
+    """Find overlapping turns without scanning the entire recording for every word."""
 
+    def __init__(self, turns: list[SpeakerTurn]) -> None:
+        self.turns = sorted(turns, key=lambda turn: turn.start)
+        self.starts = [turn.start for turn in self.turns]
+        # Ends need not be sorted when voices overlap. Keep the latest end so far
+        # and its speaker for the nearest-neighbour fallback in silent gaps.
+        self.ends: list[float] = []
+        self.previous: list[int] = []
+        latest = self.turns[0]
+        for turn in self.turns:
+            if turn.end > latest.end:
+                latest = turn
+            self.ends.append(latest.end)
+            self.previous.append(latest.speaker)
 
-def _speaker_at(start: float, end: float, turns: list[SpeakerTurn]) -> int | None:
-    """Speaker overlapping the span the most, or the nearest one when none overlaps."""
-    if not turns:
-        return None
-    best = max(turns, key=lambda turn: _overlap(start, end, turn))
-    if _overlap(start, end, best) > 0:
-        return best.speaker
-    middle = (start + end) / 2
-    return min(turns, key=lambda turn: min(abs(middle - turn.start), abs(middle - turn.end))).speaker
+    def speaker_at(self, start: float, end: float) -> int:
+        first = bisect_right(self.ends, start)
+        stop = bisect_left(self.starts, end)
+        totals: dict[int, float] = {}
+        covered: dict[int, float] = {}
+        for index in range(first, stop):
+            turn = self.turns[index]
+            # Count the union of each speaker's intervals, even for nested turns.
+            left = max(turn.start, covered.get(turn.speaker, start))
+            right = min(end, turn.end)
+            if right > left:
+                totals[turn.speaker] = totals.get(turn.speaker, 0.0) + (right - left)
+                covered[turn.speaker] = right
+        if totals:
+            return max(totals, key=totals.__getitem__)
+        middle = (start + end) / 2
+        if first and (
+            first == len(self.turns)
+            or middle - self.ends[first - 1] <= self.starts[first] - middle
+        ):
+            return self.previous[first - 1]
+        return self.turns[first].speaker
 
 
 def speaker_label(index: int) -> str:
@@ -189,14 +216,15 @@ def assign_speakers(
     """
     if not turns:
         return segments
-    pieces: list[tuple[TranscriptSegment, int | None]] = []
+    speakers = _SpeakerIndex(turns)
+    pieces: list[tuple[TranscriptSegment, int]] = []
     for segment in segments:
         if not segment.words:
-            pieces.append((segment, _speaker_at(segment.start, segment.end, turns)))
+            pieces.append((segment, speakers.speaker_at(segment.start, segment.end)))
             continue
-        runs: list[tuple[int | None, list[TranscriptWord]]] = []
+        runs: list[tuple[int, list[TranscriptWord]]] = []
         for word in segment.words:
-            speaker = _speaker_at(word.start, word.end, turns)
+            speaker = speakers.speaker_at(word.start, word.end)
             if runs and runs[-1][0] == speaker:
                 runs[-1][1].append(word)
             else:
@@ -212,8 +240,8 @@ def assign_speakers(
     numbering: dict[int, int] = {}
     labelled: list[TranscriptSegment] = []
     for segment, raw in pieces:
-        if raw is not None and raw not in numbering:
+        if raw not in numbering:
             numbering[raw] = len(numbering) + 1
-        label = speaker_label(numbering[raw]) if raw is not None else None
+        label = speaker_label(numbering[raw])
         labelled.append(replace(segment, speaker=label))
     return labelled

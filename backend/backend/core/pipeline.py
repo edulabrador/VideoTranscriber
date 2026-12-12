@@ -17,6 +17,7 @@ from backend.core.errors import AudioExtractionError, JobCancelledError, Transcr
 from backend.core.exporter import write_all
 from backend.core.history import HistoryItem, history_store
 from backend.core.job_manager import JobStatus
+from backend.core.job_temp import JobTemp
 from backend.core.model_manager import model_cache
 from backend.core.transcriber import (
     TranscriptionOptions,
@@ -48,6 +49,8 @@ class TranscriptionTurns:
         try:
             while True:
                 with self._condition:
+                    if cancel_event.is_set():
+                        raise JobCancelledError()
                     if self._waiting[0] is ticket and not self._running:
                         self._waiting.popleft()
                         self._running = True
@@ -57,8 +60,6 @@ class TranscriptionTurns:
                 if position != last_position:
                     on_position(position)
                     last_position = position
-                if cancel_event.is_set():
-                    raise JobCancelledError()
                 with self._condition:
                     self._condition.wait(0.25)
         except BaseException:
@@ -100,14 +101,16 @@ class PreparationSlots:
     def acquire(self, cancel_event: threading.Event, on_wait: Callable[[], None]) -> None:
         waited = False
         with self._condition:
-            while self._active >= self._limit:
+            while True:
                 if cancel_event.is_set():
                     raise JobCancelledError()
+                if self._active < self._limit:
+                    self._active += 1
+                    return
                 if not waited:
                     on_wait()
                     waited = True
                 self._condition.wait(0.25)
-            self._active += 1
 
     def release(self) -> None:
         with self._condition:
@@ -143,6 +146,7 @@ class URLSource:
 class FileSource:
     path: Path
     original_name: str
+    upload: JobTemp | None = None
 
 
 Source = URLSource | FileSource
@@ -189,12 +193,15 @@ def run_pipeline(
     audio_quality: AudioQuality = "balanced",
     options: TranscriptionOptions | None = None,
     record_history: bool = True,
+    replaces: str | None = None,
+    on_retired: Callable[[str], None] | None = None,
 ) -> TranscriptionResult:
     options = options or TranscriptionOptions()
     cancel_event = cancel_event or threading.Event()
     output_dir = output_dir or (settings.output_dir / job_id)
-    job_temp_dir = settings.temp_dir / job_id
-    job_temp_dir.mkdir(parents=True, exist_ok=True)
+    upload = source.upload if isinstance(source, FileSource) else None
+    workspace = upload or JobTemp(settings.temp_dir / job_id)
+    job_temp_dir = workspace.path
     # A failed or cancelled job must not leave a half-written folder (for example
     # the audio copy) that no history entry points to.
     output_is_new = not output_dir.exists()
@@ -205,6 +212,8 @@ def run_pipeline(
     try:
         if cancel_event.is_set():
             raise JobCancelledError()
+        if upload is None:
+            workspace.create()
         if isinstance(source, URLSource):
             validators.validate_supported_url(source.url)
 
@@ -371,7 +380,7 @@ def run_pipeline(
         )
 
         if record_history:
-            history_store.add_entry(
+            retired = history_store.add_entry(
                 HistoryItem(
                     id=job_id,
                     source_type=source_type,
@@ -381,8 +390,12 @@ def run_pipeline(
                     duration=result.duration,
                     word_count=result.word_count,
                     language=result.language,
-                )
+                ),
+                replaces=replaces,
             )
+            if on_retired:
+                for removed_id in retired:
+                    on_retired(removed_id)
         logger.info("Job %s timings (seconds): %s", job_id, result.timings)
 
         succeeded = True
@@ -393,6 +406,6 @@ def run_pipeline(
     except Exception as exc:  # noqa: BLE001 - single boundary that wraps any unexpected failure
         raise TranscriberError(f"Se produjo un error inesperado: {exc}") from exc
     finally:
-        shutil.rmtree(job_temp_dir, ignore_errors=True)
+        workspace.cleanup()
         if not succeeded and output_is_new:
             shutil.rmtree(output_dir, ignore_errors=True)

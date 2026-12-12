@@ -17,6 +17,7 @@ export function CancelButton() {
       setCancelling(false);
       dispatch({
         type: "CONNECTION_ERROR",
+        jobId: state.jobId,
         message:
           error instanceof Error
             ? error.message

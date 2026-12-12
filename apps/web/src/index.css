@@ -805,6 +805,17 @@ input::placeholder {
   max-height: 600px;
   overflow-y: auto;
 }
+.library-pages {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+  color: var(--secondary);
+  font-size: 11px;
+}
 .library-item {
   padding: 17px 0;
   border-top: 1px solid var(--line);
@@ -1632,6 +1643,22 @@ button.timestamp:hover {
 .match-count {
   flex-shrink: 0;
   font-size: 11px;
+}
+.draft-notice {
+  font-size: 12px;
+  margin-bottom: 12px;
+  color: var(--secondary);
+}
+.draft-conflict {
+  overflow-wrap: anywhere;
+  margin-bottom: 14px;
+}
+.draft-conflict > * + * {
+  margin-top: 8px;
+}
+.draft-conflict button {
+  max-width: 100%;
+  white-space: normal;
 }
 .speaker-names {
   display: grid;

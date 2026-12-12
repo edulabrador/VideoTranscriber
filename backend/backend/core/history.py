@@ -4,7 +4,7 @@ import re
 import shutil
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -12,9 +12,12 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from backend.config import settings
-from backend.core.exporter import PROCESSING_VERSION, read_json, result_from_payload, write_all
+from backend.core.edit_transaction import RevisionConflict, publish_edit, recover_edit
+from backend.core.exporter import PROCESSING_VERSION, read_json, result_from_payload
 from backend.core.fileio import atomic_write_text, interprocess_lock
 from backend.core.model_manager import select_device
+from backend.core.search import TranscriptIndex
+from backend.core.summarizer import SUMMARY_FILE
 from backend.core.transcriber import (
     TranscriptionOptions,
     TranscriptionProfile,
@@ -25,6 +28,7 @@ from backend.core.transcriber import (
 _QUALITY_RANK = {"compact": 0, "balanced": 1, "best": 2}
 # Marks a folder whose history entry was deleted on purpose while keeping its files.
 KEPT_MARKER = ".kept"
+ARCHIVE_MARKER = ".archived"
 # Folders renamed to this prefix are being deleted; a crash may leave one behind.
 DELETING_PREFIX = ".deleting-"
 _JOB_ID = re.compile(r"job_[A-Za-z0-9_-]{1,64}")
@@ -111,11 +115,14 @@ class HistoryStore:
         self._max_failed = max_failed
         self._output_dir = output_dir
         self._thread_lock = threading.Lock()
+        self._index = TranscriptIndex()
+        self._journal = path.with_name(path.name + ".pending")
 
     @contextmanager
     def _lock(self) -> Iterator[None]:
         """Serialise access within this process and with the CLI in another process."""
         with self._thread_lock, interprocess_lock(self._path.with_name(self._path.name + ".lock")):
+            recover_edit(self._journal, self._path, self._job_dir)
             yield
 
     def _read(self) -> list[dict]:
@@ -175,10 +182,19 @@ class HistoryStore:
                     word_count=int(payload.get("word_count", 0)),
                     language=str(payload.get("language", "")),
                 )))
+                if (path / ARCHIVE_MARKER).is_file():
+                    entries[-1]["archived"] = True
             except (OSError, ValueError, TypeError, AttributeError):
                 continue
         entries.sort(key=lambda entry: entry["created_at"], reverse=True)
-        return entries[: self._max_entries]
+        # A damaged history must never turn a protected copy into an orphan.
+        active = 0
+        for entry in entries:
+            if not entry.get("archived"):
+                active += 1
+                if active > self._max_entries:
+                    entry["archived"] = True
+        return entries
 
     def _write(self, entries: list[dict]) -> None:
         atomic_write_text(self._path, json.dumps(entries, indent=2, ensure_ascii=False))
@@ -211,10 +227,26 @@ class HistoryStore:
             except (KeyError, TypeError, ValueError, OSError):
                 return None
 
-    def add_entry(self, item: HistoryItem) -> None:
+    def _protect_version(self, entry: dict) -> bool:
+        path = self._job_dir(entry["id"])
+        if path is None or entry.get("edit_id") or (path / SUMMARY_FILE).exists():
+            return True
+        try:
+            return bool(read_json(path / "transcript.json").edited)
+        except (OSError, KeyError, TypeError, ValueError):
+            return True  # Never discard an earlier version we could not inspect.
+
+    def add_entry(self, item: HistoryItem, *, replaces: str | None = None) -> list[str]:
         source_key = _source_key(item.source)
+        new_entry = asdict(item)
+        if item.status == "completed":
+            new_entry["preview"] = self._preview(item.id)
         with self._lock():
             entries = [entry for entry in self._read() if entry.get("id") != item.id]
+            if replaces:
+                # Two forced requests may have started against the same old result.
+                # Both must consume one history slot together, even at capacity.
+                new_entry["replaces"] = replaces
             if item.status == "completed":
                 # A success supersedes earlier failures of the same source.
                 entries = [
@@ -222,12 +254,29 @@ class HistoryStore:
                     if entry.get("status", "completed") == "completed"
                     or _source_key(entry.get("source", "")) != source_key
                 ]
-            entries.insert(0, asdict(item))
+            entries.insert(0, new_entry)
             kept: list[dict] = []
             dropped: list[dict] = []
             completed = failed = 0
             for entry in entries:
                 if entry.get("status", "completed") == "completed":
+                    if entry.get("archived"):
+                        kept.append(entry)
+                        continue
+                    if (
+                        item.status == "completed" and replaces and entry["id"] != item.id
+                        and (entry["id"] == replaces or entry.get("replaces") == replaces)
+                        and replaces != item.id and _source_key(entry.get("source", "")) == source_key
+                    ):
+                        if self._protect_version(entry):
+                            folder = self._job_dir(entry["id"])
+                            if folder and folder.is_dir():
+                                (folder / ARCHIVE_MARKER).touch()
+                            entry["archived"] = True
+                            kept.append(entry)
+                        else:
+                            dropped.append(entry)
+                        continue
                     completed += 1
                     (kept if completed <= self._max_entries else dropped).append(entry)
                 else:
@@ -238,6 +287,7 @@ class HistoryStore:
         # Transcripts pushed out of the history can no longer be opened; free their files.
         for entry in dropped:
             self._remove_files(str(entry.get("id", "")))
+        return [entry["id"] for entry in dropped]
 
     def orphan_outputs(self) -> list[Path]:
         """Output folders no history entry references and nobody chose to keep."""
@@ -251,34 +301,72 @@ class HistoryStore:
             and path.name not in known and not (path / KEPT_MARKER).exists()
         )
 
+    def _preview(self, item_id: str) -> str:
+        path = self._job_dir(item_id)
+        if path is not None:
+            try:
+                with (path / "transcript.txt").open(encoding="utf-8") as file:
+                    return file.read(240)
+            except (OSError, UnicodeError):
+                pass
+        return ""
+
+    def _full_text(self, item_id: str) -> str:
+        folder = self._job_dir(item_id)
+        if folder is None:
+            raise FileNotFoundError(item_id)
+        return (folder / "transcript.txt").read_text(encoding="utf-8")
+
     def list_entries(self, query: str = "") -> list[dict]:
+        return self.page(query)[0]
+
+    def _search(self, entries: list[dict], query: str) -> set[str]:
+        return self._index.matches(
+            {e["id"]: e.get("edit_id", "") for e in entries
+             if e.get("status", "completed") == "completed" and _JOB_ID.fullmatch(e["id"])},
+            query, self._full_text,
+        )
+
+    def warm_search(self) -> None:
         with self._lock():
             entries = self._read()
-            matches: list[dict] = []
-            previews = 0
-            query = query.strip().casefold()
-            for entry in entries:
-                path = self._job_dir(entry["id"])
-                if path is None:
-                    continue
-                entry.setdefault("status", "completed")
-                text = ""
-                try:
-                    if entry["status"] == "completed" and (query or previews < 2):
-                        with (path / "transcript.txt").open(encoding="utf-8") as transcript:
-                            text = transcript.read() if query else transcript.read(240)
-                except OSError:
-                    pass
-                searchable = " ".join(
-                    (entry.get("title", ""), entry.get("source", ""), entry.get("error") or "", text)
-                )
-                if query and query not in searchable.casefold():
-                    continue
-                if text and previews < 2:
-                    entry["text"] = text[:240]
+        self._search(entries, "")
+
+    def page(
+        self, query: str = "", offset: int = 0, limit: int | None = None,
+    ) -> tuple[list[dict], int]:
+        with self._lock():
+            entries = self._read()
+        entries = [e for e in entries if _JOB_ID.fullmatch(e["id"])]
+        query = query.strip().casefold()
+        if query:
+            matches = self._search(entries, query)
+            entries = [
+                e for e in entries
+                if e["id"] in matches
+                or query in " ".join(
+                    (e.get("title", ""), e.get("source", ""), e.get("error") or "")
+                ).casefold()
+            ]
+        page = entries[offset:offset + limit if limit is not None else None]
+        previews = 0
+        for entry in page:
+            if entry.setdefault("status", "completed") == "completed" and previews < 2:
+                text = entry.get("preview")
+                if text is None:  # Existing libraries are upgraded lazily.
+                    text = self._preview(entry["id"])
+                if text:
+                    entry["text"] = text
                     previews += 1
-                matches.append(entry)
-            return matches
+        return page, len(entries)
+
+    def read_export(self, item_id: str, filename: str) -> bytes:
+        """Read a committed export, waiting for any pending edit to finish."""
+        with self._lock():
+            folder = self._job_dir(item_id)
+            if folder is None:
+                raise FileNotFoundError(item_id)
+            return (folder / filename).read_bytes()
 
     def find_cached(
         self,
@@ -286,6 +374,7 @@ class HistoryStore:
         profile: TranscriptionProfile,
         audio_quality: str,
         options: TranscriptionOptions | None = None,
+        for_replacement: bool = False,
     ) -> tuple[str, TranscriptionResult] | None:
         options = options or TranscriptionOptions()
         source_key = _source_key(source)
@@ -297,7 +386,7 @@ class HistoryStore:
             entries = self._read()
 
         for entry in entries:
-            if entry.get("status", "completed") != "completed":
+            if entry.get("status", "completed") != "completed" or entry.get("archived"):
                 continue
             if _source_key(entry.get("source", "")) != source_key:
                 continue
@@ -317,7 +406,7 @@ class HistoryStore:
                     for key, default in TranscriptionOptions().cache_fields().items()
                 }
                 compatible = (
-                    payload.get("processing_version") == PROCESSING_VERSION
+                    (for_replacement or payload.get("processing_version") == PROCESSING_VERSION)
                     and payload.get("model_size") == model
                     and payload.get("beam_size") == beam_size
                     and cached_options == options.cache_fields()
@@ -333,6 +422,9 @@ class HistoryStore:
         item_id: str,
         segment_texts: dict[int, str] | None = None,
         speaker_names: dict[str, str] | None = None,
+        *,
+        base_revision: str | None = None,
+        on_saved: Callable[[TranscriptionResult], None] | None = None,
     ) -> TranscriptionResult | None:
         """Apply hand corrections and rewrite every export. None if the item is unknown."""
         with self._lock():
@@ -347,6 +439,8 @@ class HistoryStore:
                 return None
             payload = json.loads((path / "transcript.json").read_text(encoding="utf-8"))
             result = result_from_payload(payload)
+            if base_revision is not None and result.revision != base_revision:
+                raise RevisionConflict()
             for index, text in (segment_texts or {}).items():
                 if not 0 <= index < len(result.segments):
                     raise ValueError(f"No existe el fragmento {index}")
@@ -357,16 +451,9 @@ class HistoryStore:
                     segment.speaker = (speaker_names or {})[segment.speaker].strip()
             result.text = " ".join(s.text for s in result.segments if s.text).strip()
             result.edited = True
-            write_all(
-                result,
-                path,
-                source=payload.get("source", entry.get("source", "")),
-                title=payload.get("title", entry.get("title", "")),
-                created_at=payload.get("created_at", entry.get("created_at", "")),
-                audio_quality=payload.get("audio_quality", "best"),
-            )
-            entry["word_count"] = result.word_count
-            self._write(entries)
+            publish_edit(path, self._journal, result, payload, entry, lambda: self._write(entries))
+            if on_saved:
+                on_saved(result)
             return result
 
     def delete_entry(self, item_id: str, delete_files: bool = False) -> bool:

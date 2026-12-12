@@ -53,8 +53,8 @@ iniciador de doble clic, y en macOS y Linux con `scripts/setup.sh`.
   legibles (máximo dos líneas de 42 caracteres y 6 segundos) y JSON.
 - En vídeos de YouTube, cada marca de tiempo abre el vídeo en ese momento.
 - Los trabajos fallidos quedan en el historial con su error y se pueden reintentar.
-- Historial local de hasta 1.000 transcripciones. Los trabajos fallidos se guardan
-  aparte y nunca desplazan a las transcripciones.
+- Historial local de hasta 1.000 transcripciones activas. Los trabajos fallidos y las
+  versiones anteriores protegidas se guardan aparte.
 - Reproductor de audio junto al texto: cada marca de tiempo lleva a ese momento y la
   frase que suena se resalta.
 - Corrección del texto y de los nombres de los hablantes desde la interfaz. Al
@@ -62,7 +62,8 @@ iniciador de doble clic, y en macOS y Linux con `scripts/setup.sh`.
 - Búsqueda dentro de la transcripción abierta, con resaltado y recuento.
 - Resumen, puntos clave y capítulos con un modelo local de
   [Ollama](https://ollama.com), si está instalado. Ver más abajo.
-- Búsqueda en todos los textos del historial y apertura de resultados antiguos.
+- Biblioteca por páginas de 20 resultados y búsqueda dentro de todos los textos.
+- Recuperación de borradores al cambiar de vídeo o recargar la misma pestaña.
 - Recuperación del último trabajo al recargar la página y avisos de desconexión.
 - Opción para volver a transcribir sin reutilizar el resultado guardado.
 - Interfaz en español, modo oscuro y diseño adaptable.
@@ -211,7 +212,7 @@ La configuración local está en `.env`. Este archivo nunca se sube a GitHub.
 | `MAX_CACHED_MODELS` | `2` | Modelos que se conservan entre trabajos. En CUDA solo el activo ocupa VRAM |
 | `MODEL_IDLE_UNLOAD_SECONDS` | `900` | Libera los modelos tras ese tiempo sin uso. `0` los mantiene |
 | `MAX_CONCURRENT_DOWNLOADS` | `2` | Trabajos que descargan o preparan audio a la vez. El resto espera su turno en la cola |
-| `MAX_HISTORY_ENTRIES` | `1000` | Transcripciones guardadas. Al superarlo se borra la más antigua y sus archivos |
+| `MAX_HISTORY_ENTRIES` | `1000` | Transcripciones activas. Al superarlo se borra la más antigua y sus archivos. Las versiones anteriores protegidas no cuentan para el límite |
 | `MAX_FAILED_ENTRIES` | `20` | Trabajos fallidos que se recuerdan, aparte del límite anterior |
 | `MAX_UPLOAD_BYTES` | `536870912` | Tamaño máximo de una subida (512 MiB) |
 | `KEEP_AUDIO` | `true` | Guarda una copia ligera del audio (unos 20 MB por hora) para escucharla |
@@ -268,7 +269,8 @@ Si tienes [Ollama](https://ollama.com) en marcha con algún modelo (por ejemplo
 `ollama pull llama3.2`), aparece el botón **Resumir** bajo la transcripción. Genera un
 resumen, los puntos clave y capítulos con marcas de tiempo, y lo guarda como
 `summary.md` junto al resto de exportaciones. Todo ocurre en tu ordenador. Las
-transcripciones largas se resumen por partes y después se combinan. Con un modelo
+transcripciones largas se resumen por partes. Si las notas no caben juntas, se
+combinan en varias rondas conservando su orden. Con un modelo
 pequeño en CPU puede tardar varios minutos: el resumen se genera en segundo plano,
 muestra qué parte se está procesando y se puede cancelar. Si corriges la
 transcripción después, la interfaz avisa de que el resumen ha quedado desactualizado.
@@ -283,9 +285,22 @@ espera en cola, carga o descarga del modelo y transcripción. En YouTube se mues
 el idioma y formato de la pista original cuando se identifica con confianza; en caso
 contrario se avisa de que se usa la pista por defecto.
 
-La casilla **Volver a transcribir** ignora la caché. Los resultados anteriores a una
+La casilla **Volver a transcribir** ignora la caché. Al terminar con éxito, el resultado
+nuevo sustituye al anterior con los mismos ajustes. Si ya corregiste el texto o
+guardaste un resumen, la biblioteca conserva el anterior con la etiqueta **Versión
+anterior**. Estas versiones y su audio ocupan espacio hasta que decidas eliminarlas.
+Los resultados anteriores a una
 actualización del procesamiento, o creados con otro modelo o búsqueda, no se reutilizan
 automáticamente. Siguen disponibles para abrir y exportar desde el historial.
+
+Al corregir, la aplicación guarda en esta pestaña solo los cambios de texto y
+nombres. Guarda la corrección antes de cerrar la pestaña. Si el navegador bloquea
+el almacenamiento, el borrador se mantiene en memoria hasta recargar. Si otra
+pestaña ha guardado cambios, puedes revisarlos antes de volver a guardar.
+La edición se publica junto con los cinco formatos y el recuento de palabras.
+
+Al abrir la biblioteca se prepara un índice de búsqueda en memoria. Si buscas antes
+de que se complete, la primera consulta puede tardar unos segundos.
 
 Al recargar el navegador se recupera el último trabajo. Si se pierde la conexión,
 la interfaz avisa y reintenta. Los resultados terminados se recuperan del disco
@@ -327,8 +342,8 @@ Estos directorios no se suben a GitHub:
 
 - `models/`: modelos de reconocimiento.
 - `output/`: textos y subtítulos generados.
-- `temp/`: audio temporal. Lo que quede de un cierre a mitad de trabajo se borra al
-  arrancar.
+- `temp/`: audio temporal. Al arrancar se limpian las carpetas abandonadas y se
+  respetan los trabajos activos de otros procesos, incluida la terminal.
 - `backend/data/`: historial.
 - `.env`: configuración privada.
 
