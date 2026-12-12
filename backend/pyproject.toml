@@ -5,7 +5,7 @@ description = "Local-first YouTube, Instagram, TikTok, and X video transcriber"
 requires-python = ">=3.11"
 dependencies = [
   "fastapi>=0.115",
-  "filelock>=4.2.1",
+  "filelock>=4.3.0",
   "uvicorn[standard]>=0.32",
   "faster-whisper>=1.0.3",
   "yt-dlp[default]>=2026.10.26",
@@ -46,8 +46,8 @@ line-length = 100
 target-version = "py311"
 
 [tool.uv]
-# Keep transitive cache-lock and legacy wheel tooling above their security fixes.
-constraint-dependencies = ["filelock>=4.2.1", "setuptools>=84.1.0"]
+# filelock has a direct minimum above. Keep legacy wheel tooling patched too.
+constraint-dependencies = ["setuptools>=84.1.0"]
 
 [tool.mypy]
 python_version = "3.11"

@@ -456,7 +456,7 @@ El código propio de VideoTranscriber utiliza la licencia [MIT](LICENSE).
 <details>
 <summary><strong>Dependencias revisadas de Cobalt</strong></summary>
 
-Usa Node 20.19 o posterior y pnpm 11.25.0. Los instaladores aplican `scripts/cobalt-security.patch` sobre el commit fijado, sin descargar una rama cambiante. El parche solo actualiza el bloqueo y la configuración de dependencias; conserva las versiones nativas existentes. Si hay cambios locales incompatibles, el proceso se detiene antes de sobrescribirlos.
+Usa Node 20.19 o posterior y pnpm 11.25.0. Los instaladores aplican `scripts/cobalt-security.patch` sobre el commit fijado. Solo instalan la API y su módulo de versión con el bloqueo de `scripts/cobalt-api/pnpm-lock.yaml`. La interfaz de Cobalt y sus herramientas de desarrollo quedan fuera de la instalación. Se conservan las versiones nativas existentes. El instalador comprueba el bloqueo original o el de la instalación anterior antes de sustituirlo. Si encuentra cambios locales incompatibles, se detiene antes de sobrescribirlos.
 
 En una instalación existente, con los procesos parados y tras actualizar el código, ejecuta en este orden `pnpm install --frozen-lockfile`, `node scripts/apply-cobalt-security.mjs`, `pnpm --dir services/cobalt install --frozen-lockfile` y `uv sync --project backend --locked`. Después puedes reiniciar la aplicación. No se cambian credenciales ni datos operativos.
 
