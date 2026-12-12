@@ -10,7 +10,6 @@ test("switching jobs, cached links, tab drafts, conflicting saves and paginated 
   );
   t.after(() => browser.close());
   const page = await browser.newPage();
-  page.setDefaultTimeout(10_000);
   const origin = "http://127.0.0.1:8187";
   const jobs = ["job_A", "job_B"].map((id) => ({
     id, source: `https://www.youtube.com/watch?v=abcdefghij${id.at(-1)}`,
@@ -106,6 +105,8 @@ test("switching jobs, cached links, tab drafts, conflicting saves and paginated 
   assert.match(await draft("job_B"), /Editado B/);
   await button("Revisar mis cambios sobre la última versión").click();
   await button("Guardar cambios").click();
+  // The textarea itself already contains "Editado B" before PATCH resolves.
+  await editor.waitFor({ state: "detached" });
   await page.getByText("Editado B", { exact: true }).waitFor();
   assert.equal(await draft("job_B"), null);
   assert.deepEqual(patches, [["job_A", "a1"], ["job_B", "b1"], ["job_B", "b2"]]);
@@ -130,6 +131,7 @@ test("switching jobs, cached links, tab drafts, conflicting saves and paginated 
   await editor.fill("Para descartar");
   page.once("dialog", (dialog) => void dialog.accept());
   await button("Descartar borrador").click();
+  await editor.waitFor({ state: "detached" });
   assert.equal(await draft("job_A"), null);
   await button("Corregir texto").click();
   await editor.fill("Para eliminar");

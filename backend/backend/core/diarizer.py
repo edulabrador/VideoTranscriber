@@ -43,7 +43,8 @@ SEGMENTATION_MODEL = _ModelFile(
 EMBEDDING_MODEL = _ModelFile(
     "embedding.onnx",
     f"{_RELEASES}/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx",
-    "e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012",
+    # Upstream replaced this asset on 2026-12-07 (release asset 845903141).
+    "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b",
 )
 
 
